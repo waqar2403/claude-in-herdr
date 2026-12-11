@@ -6,6 +6,7 @@ The Claude Code desktop app experience in the terminal: a layout and two mods fo
 
 ## Features
 
+- **Desktop look**: the Claude desktop app's font (Anthropic Interface), icons, colours and text sizes, measured from the app. `herdr-claude look` builds the font and icons from the Claude app on your computer; nothing of Anthropic's is in this repo.
 - **Sessions sidebar**: sessions grouped by folder, collapsible, with search, pin, rename and archive. Sessions from the desktop app show up too.
 - **Chat view**: messages, tool steps, the task list and a live "Thinking" line next to the terminal.
 - **Edit and revert**: under any message you sent, edit it (the chat goes back to before it) or revert the chat and Claude's file edits to that point. Both use Claude's own `/rewind`.

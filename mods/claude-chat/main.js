@@ -17,28 +17,29 @@
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, TextView, Textarea, TextareaState, ScrollHandle } from "gpui-base";
 import { exec, hc, home, terminals, agents, panes, focused, run, settings, checking, window as appWindow, props, nextCommand, notify, pickFiles } from "herdr";
+import { T, uiFont, loadIcons, icon, isz } from "./look.js";
 
 const HELPER = () => `${home()}/.local/bin/herdr-claude`;
-const FONT = ".SystemUIFont";
 const MONO = "Menlo";
-const ICON = (n) => `mods/workspace-chrome/${n}.svg`;
-const OWN = (n) => `mods/claude-chat/${n}.svg`;
-const COLUMN = 768; // the desktop app's reading width
+const ICON = (n) => icon(n, `mods/workspace-chrome/${n}.svg`);
+const OWN = (n) => icon(n, `mods/claude-chat/${n}.svg`);
+const COLUMN = 960; // the desktop app's reading width (768 px at its 125%)
 const TURNS_SHOWN = 24; // older turns load on "Show earlier messages"
 
-// Close to the desktop app's conversation colors; light follows the same steps.
+// The desktop app's conversation colors: dark measured from its window, light from its own
+// light values (text 90%, secondary 60%, placeholder 54% black; fills 5% black).
 const PALETTE = {
   dark: {
-    bg: "#1f1f1e", text: "#ececeb", dim: "#a6a6a3", faint: "#7b7b78", bubble: "#30302e", line: "#363634",
-    hover: "#2a2a28", field: "#262625", fieldLine: "#3b3b39", add: "#5bbf7c", rm: "#ec6f6a",
-    send: "#ececeb", sendText: "#1f1f1e", off: "#4a4a47",
-    popover: "#2a2a29", ringTrack: "#45453f", warn: "#d9a35b", low: "#ec6f6a", seg: "#45453f", accent: "#d97757",
+    bg: "#191919", text: "#efefef", dim: "#9c9c9c", faint: "#828282", bubble: "#252525", line: "#353535",
+    hover: "#252525", field: "#303030", fieldLine: "#3a3a3a", add: "#32d74b", rm: "#ff6159",
+    send: "#efefef", sendText: "#191919", off: "#4a4a4a",
+    popover: "#303030", ringTrack: "#3a3a3a", warn: "#d99f38", low: "#f49090", seg: "#3d3d3d", accent: "#d97757", ultra: "#a69aea",
   },
   light: {
-    bg: "#faf9f7", text: "#1f1f1e", dim: "#6b6b68", faint: "#9a9a96", bubble: "#efeeeb", line: "#e3e2de",
-    hover: "#f0efec", field: "#ffffff", fieldLine: "#dddcd8", add: "#1a7f37", rm: "#cf222e",
-    send: "#1f1f1e", sendText: "#ffffff", off: "#d4d3cf",
-    popover: "#ffffff", ringTrack: "#dcdbd6", warn: "#b7791f", low: "#cf222e", seg: "#ffffff", accent: "#c96442",
+    bg: "#ffffff", text: "#1a1a1a", dim: "#666666", faint: "#767676", bubble: "#f2f2f2", line: "#e0e0e0",
+    hover: "#f2f2f2", field: "#ffffff", fieldLine: "#dcdcdc", add: "#1e9e3c", rm: "#ff3a30",
+    send: "#1a1a1a", sendText: "#ffffff", off: "#d6d6d6",
+    popover: "#ffffff", ringTrack: "#e0e0e0", warn: "#895902", low: "#a42528", seg: "#ebebeb", accent: "#ba5b3c", ultra: "#6b5bd2",
   },
 };
 const pal = () => PALETTE[settings()?.dark === false ? "light" : "dark"];
@@ -254,6 +255,7 @@ function pickKeys(pr, n) {
 
 export default class ClaudeChat extends View {
   init(_p, cx) {
+    cx.spawn(async (cx) => { await loadIcons(); cx.notify(); });
     this.events = [];
     this.offset = 0;
     this.model = null;
@@ -280,7 +282,7 @@ export default class ClaudeChat extends View {
     this.ultracode = null; // { on, note, ts }: the last /effort ultracode result in the transcript
     this.scroll = ScrollHandle.new();
     this.toEnd = true;
-    this.box = TextareaState.new({ placeholder: "Reply to Claude…" });
+    this.box = TextareaState.new({ placeholder: "Type / for commands" });
     this.box.set_auto_grow(1, 10);
     this.box.on("submit", (e, cx) => { if (!e.shift) this.send(cx, true); });
     this.box.on("change", (_e, cx) => { this.changed(cx); cx.notify(); });
@@ -513,12 +515,12 @@ export default class ClaudeChat extends View {
     let row = h_flex().w_full().justify_end().items_center().gap(2).pt(4)
       .when(!(busy || confirm || copied || this.hoverMsg === key), (el) => el.invisible());
     if (busy) {
-      return row.child(h_flex().h(24).gap(6).items_center().text_size(12.5).text_color(p.dim)
-        .child(svg(ICON("spinner")).size(13).spin(900)).child("Going back…"));
+      return row.child(h_flex().h(24).gap(6).items_center().text_size(T.foot).text_color(p.dim)
+        .child(svg(ICON("spinner")).size(isz(13)).spin(900)).child("Going back…"));
     }
     const btn = (id, icon, tip, fn) => div().id(`${id}-${key}`).p(5).rounded(6).text_color(p.faint).cursor_pointer()
       .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip(tip)
-      .on_click((_e, cx) => fn(cx)).child(svg(icon).size(14));
+      .on_click((_e, cx) => fn(cx)).child(svg(icon).size(isz(14)));
     row = row.child(btn("ucp", copied ? ICON("check") : OWN("copy"), copied ? "Copied" : "Copy", (cx) => {
       cx.write_to_clipboard(e.text ?? "");
       this.copied = key;
@@ -528,7 +530,7 @@ export default class ClaudeChat extends View {
     if (!idle || !this.term()) return row;
     row = row.child(btn("ued", OWN("pencil"), "Edit: go back to before this message and change it", (cx) => this.rewindTo(cx, key, e, "edit")));
     if (confirm) {
-      return row.child(div().id(`urv-${key}`).h(24).px(10).ml(2).flex().items_center().rounded(6).text_size(12.5)
+      return row.child(div().id(`urv-${key}`).h(24).px(10).ml(2).flex().items_center().rounded(6).text_size(T.foot)
         .bg(p.hover).text_color(p.text).cursor_pointer().hover((s) => s.opacity(0.85))
         .on_click((_e, cx) => this.rewindTo(cx, key, e, "revert"))
         .child("Revert chat and files to here?"));
@@ -923,14 +925,14 @@ export default class ClaudeChat extends View {
     if (st && st !== "working" && st !== "blocked") list = list.map((t) => (t.status === "in_progress" ? { ...t, status: "completed" } : t));
     const icon = (st) => st === "completed"
       ? div().size(18).flex_none().rounded(9).bg(p.dim).flex().items_center().justify_center()
-        .child(svg(ICON("check")).size(11).text_color(p.bg))
+        .child(svg(ICON("check")).size(isz(11)).text_color(p.bg))
       : st === "in_progress"
-        ? svg(ICON("spinner")).size(18).flex_none().text_color(p.text).when(working, (el) => el.spin(900))
-        : svg(OWN("circle-dashed")).size(18).flex_none().text_color(p.faint);
+        ? svg(ICON("spinner")).size(isz(18)).flex_none().text_color(p.text).when(working, (el) => el.spin(900))
+        : svg(OWN("circle-dashed")).size(isz(18)).flex_none().text_color(p.faint);
     return v_flex().pt(16).gap(14)
-      .when(Boolean(intro), (el) => el.child(div().text_size(16).text_color(p.text).child(intro)))
+      .when(Boolean(intro), (el) => el.child(div().text_size(T.prose).text_color(p.text).child(intro)))
       .child(v_flex().id("cc-tasks").px(18).py(8).rounded(14).border(1).border_color(p.line)
-        .children(list.map((t, i) => h_flex().id(`tk-${i}`).min_h(37).gap(12).items_center().text_size(15.5)
+        .children(list.map((t, i) => h_flex().id(`tk-${i}`).min_h(37).gap(12).items_center().text_size(T.prose)
           .child(icon(t.status))
           .child(div().min_w(0).truncate().text_color(t.status === "in_progress" ? p.text : p.dim).child(t.subject)))));
   }
@@ -982,28 +984,28 @@ export default class ClaudeChat extends View {
   bubble(p, key, e, pending) {
     const files = e.files ?? [];
     const body = e.k === "shell"
-      ? div().font_family(MONO).text_size(13.5).child(`! ${e.text}`)
+      ? div().font_family(MONO).text_size(T.code).child(`! ${e.text}`)
       : e.k === "command"
-        ? div().font_family(MONO).text_size(13.5).child(e.text)
+        ? div().font_family(MONO).text_size(T.code).child(e.text)
         : e.text ? this.userText(p, key, e.text) : null;
     return h_flex().w_full().justify_end().pt(28).pb(6).child(
-      v_flex().max_w(600).px(16).py(10).gap(8).rounded(20).bg(p.bubble).text_size(15.5).text_color(p.text)
+      v_flex().max_w(750).px(21).py(14).gap(8).rounded(20).bg(p.bubble).text_size(T.prose).text_color(p.text)
         .when(Boolean(pending), (el) => el.opacity(0.6))
         .when(Boolean(body), (el) => el.child(body))
         .when(files.length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).children(files.map((f, i) => this.fileChip(p, `${key}-f${i}`, f, p.field)))))
-        .when(e.images > 0, (el) => el.child(div().text_size(12.5).text_color(p.dim).child(e.images === 1 ? "1 image" : `${e.images} images`)))
-        .when(Boolean(pending), (el) => el.child(div().text_size(12).text_color(p.dim).child(this.status() === "working" ? "Queued" : "Sending…"))));
+        .when(e.images > 0, (el) => el.child(div().text_size(T.foot).text_color(p.dim).child(e.images === 1 ? "1 image" : `${e.images} images`)))
+        .when(Boolean(pending), (el) => el.child(div().text_size(T.cap).text_color(p.dim).child(this.status() === "working" ? "Queued" : "Sending…"))));
   }
 
   // A file attached to a message: its name, with a remove button while it is still in the box.
   fileChip(p, id, path, bg, remove) {
     return h_flex().id(id).h(28).max_w(260).pl(8).pr(remove ? 3 : 10).gap(6).rounded(8).items_center().bg(bg)
-      .text_size(13).text_color(p.text).tooltip(path)
+      .text_size(T.foot).text_color(p.text).tooltip(path)
       .child(svg(OWN(IMAGE.test(path) ? "image" : "file")).size(14).flex_none().text_color(p.dim))
       .child(div().min_w(0).truncate().child(path.split("/").pop()))
       .when(Boolean(remove), (el) => el.child(div().id(`${id}-x`).p(3).rounded(5).flex_none().text_color(p.dim).cursor_pointer()
         .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip("Remove")
-        .on_click(remove).child(svg(ICON("x")).size(12))));
+        .on_click(remove).child(svg(ICON("x")).size(isz(12)))));
   }
 
   // A long message shows its first lines, with "Show more".
@@ -1019,7 +1021,7 @@ export default class ClaudeChat extends View {
     }
     return v_flex().gap(2)
       .children(shown.map((l, i) => div().id(`${key}-l${i}`).child(l || " ")))
-      .when(long, (el) => el.child(div().id(`${key}-more`).pt(6).text_size(13).text_color(p.dim).cursor_pointer()
+      .when(long, (el) => el.child(div().id(`${key}-more`).pt(6).text_size(T.foot).text_color(p.dim).cursor_pointer()
         .hover((s) => s.text_color(p.text))
         .on_click((_e, cx) => { if (open) this.expanded.delete(key); else this.expanded.add(key); cx.notify(); })
         .child(open ? "Show less" : "Show more")));
@@ -1027,16 +1029,16 @@ export default class ClaudeChat extends View {
 
   tools(p, item) {
     const open = this.expanded.has(item.key);
-    const head = h_flex().id(`tg-${item.key}`).gap(6).py(6).items_center().cursor_pointer().text_size(15).text_color(p.dim)
+    const head = h_flex().id(`tg-${item.key}`).gap(6).py(6).items_center().cursor_pointer().text_size(T.body).text_color(p.dim)
       .hover((s) => s.text_color(p.text))
       .on_click((_e, cx) => { if (open) this.expanded.delete(item.key); else this.expanded.add(item.key); cx.notify(); })
       .child(div().child(summary(item.tools)))
-      .child(svg(ICON(open ? "chevron-down" : "chevron-right")).size(13).flex_none());
+      .child(svg(ICON(open ? "chevron-down" : "chevron-right")).size(isz(13)).flex_none());
     if (!open) return v_flex().pt(4).child(head);
     return v_flex().pt(4).child(head).child(
       v_flex().ml(2).pl(14).border_l(1).border_color(p.line).gap(2).pb(4).children(item.tools.filter((t) => !quiet(t)).map((t, i) =>
-        h_flex().id(`tl-${item.key}-${i}`).gap(8).py(3).items_center().text_size(13.5).text_color(p.dim)
-          .child(svg(KIND_ICON[t.group] ?? KIND_ICON.other).size(13).flex_none().text_color(p.faint))
+        h_flex().id(`tl-${item.key}-${i}`).gap(8).py(3).items_center().text_size(T.code).text_color(p.dim)
+          .child(svg(KIND_ICON[t.group] ?? KIND_ICON.other).size(isz(13)).flex_none().text_color(p.faint))
           .child(div().min_w(0).truncate().child(t.label || t.name))
           .when(t.group === "edit" && (t.add || t.rm), (el) => el
             .child(div().flex_none().text_color(p.add).child(`+${t.add ?? 0}`))
@@ -1046,18 +1048,18 @@ export default class ClaudeChat extends View {
   edits(p, turn) {
     const files = [...turn.edits.values()];
     const add = files.reduce((n, f) => n + f.add, 0), rm = files.reduce((n, f) => n + f.rm, 0);
-    const counts = (a, r) => h_flex().gap(8).flex_none().text_size(15)
+    const counts = (a, r) => h_flex().gap(8).flex_none().text_size(T.body)
       .child(div().text_color(p.add).child(`+${a}`))
       .child(div().text_color(p.rm).child(`−${r}`));
     return v_flex().mt(18).rounded(14).border(1).border_color(p.line).text_color(p.text)
-      .child(h_flex().h(46).px(20).items_center().border_b(1).border_color(p.line).text_size(15.5)
+      .child(h_flex().h(46).px(20).items_center().border_b(1).border_color(p.line).text_size(T.prose)
         .child(files.length === 1 ? "Edited 1 file" : `Edited ${files.length} files`))
       .child(v_flex().py(6).children(files.map((f, i) =>
-        h_flex().id(`ef-${turn.key}-${i}`).h(36).px(20).gap(10).items_center().text_size(15.5)
-          .child(svg(OWN("file")).size(15).flex_none().text_color(p.dim))
+        h_flex().id(`ef-${turn.key}-${i}`).h(36).px(20).gap(10).items_center().text_size(T.prose)
+          .child(svg(OWN("file")).size(isz(15)).flex_none().text_color(p.dim))
           .child(div().flex_1().min_w(0).truncate().tooltip(f.path).child(f.path.split("/").pop()))
           .child(counts(f.add, f.rm)))))
-      .when(files.length > 1, (el) => el.child(h_flex().h(36).px(20).pb(6).gap(8).items_center().text_size(15.5)
+      .when(files.length > 1, (el) => el.child(h_flex().h(36).px(20).pb(6).gap(8).items_center().text_size(T.prose)
         .child(div().child("Total")).child(counts(add, rm))));
   }
 
@@ -1076,9 +1078,9 @@ export default class ClaudeChat extends View {
     for (const item of t.items) {
       if (item.kind === "text") {
         out.push(v_flex().pt(14).child(TextView.markdown(`md-${item.key}`, item.text).selectable(true).raw_html(false)
-          .text_size(16).text_color(p.text).w_full()));
+          .text_size(T.prose).text_color(p.text).w_full()));
       } else if (item.kind === "tools" && item.tools.some((t) => !quiet(t))) out.push(this.tools(p, item));
-      else if (item.kind === "note") out.push(div().pt(16).text_size(13).text_color(p.faint).child(item.text));
+      else if (item.kind === "note") out.push(div().pt(16).text_size(T.foot).text_color(p.faint).child(item.text));
     }
     if (t.edits.size && !live) out.push(this.edits(p, t));
     const said = t.items.filter((i) => i.kind === "text").map((i) => i.text).join("\n\n").trim();
@@ -1104,7 +1106,7 @@ export default class ClaudeChat extends View {
           cx.notify();
           cx.timer.after(1500, (cx) => { if (this.copied === t.key) { this.copied = null; cx.notify(); } });
         })
-        .child(svg(copied ? ICON("check") : OWN("copy")).size(14)));
+        .child(svg(copied ? ICON("check") : OWN("copy")).size(isz(14))));
   }
 
   // Claude is asking something in the terminal: its choices as buttons.
@@ -1113,17 +1115,17 @@ export default class ClaudeChat extends View {
     const card = v_flex().mt(18).p(16).gap(10).rounded(14).border(1).border_color(p.line).bg(p.field);
     if (!pr?.options?.length) {
       return card
-        .child(div().text_size(15.5).text_color(p.text).child("Claude needs your input in the terminal"))
+        .child(div().text_size(T.prose).text_color(p.text).child("Claude needs your input in the terminal"))
         .child(this.textButton(p, "ask-term", "Show terminal", () => this.toggleTerminal()));
     }
     return card
-      .when(Boolean(pr.text), (el) => el.child(div().text_size(14.5).text_color(p.dim).child(pr.text)))
-      .when(Boolean(pr.question), (el) => el.child(div().text_size(15.5).text_color(p.text).child(pr.question)))
-      .when(pr.detail.length > 0, (el) => el.child(v_flex().px(10).py(8).rounded(8).bg(p.bubble).font_family(MONO).text_size(12.5).text_color(p.dim)
+      .when(Boolean(pr.text), (el) => el.child(div().text_size(T.body).text_color(p.dim).child(pr.text)))
+      .when(Boolean(pr.question), (el) => el.child(div().text_size(T.prose).text_color(p.text).child(pr.question)))
+      .when(pr.detail.length > 0, (el) => el.child(v_flex().px(10).py(8).rounded(8).bg(p.bubble).font_family(MONO).text_size(T.foot).text_color(p.dim)
         .children(pr.detail.map((l, i) => div().id(`pd-${i}`).truncate().child(l)))))
       .child(v_flex().gap(4).children(pr.options.map((o, n) =>
         h_flex().id(`po-${n}`).h(36).px(12).gap(10).rounded(8).items_center().cursor_pointer()
-          .text_size(14.5).text_color(p.text).hover((s) => s.bg(p.hover))
+          .text_size(T.body).text_color(p.text).hover((s) => s.bg(p.hover))
           .on_click((_e, cx) => { const k = pickKeys(pr, n); if (k) this.keys(cx, ...k); })
           .child(div().flex_none().w(18).text_color(p.faint).child(String(n + 1)))
           .child(div().min_w(0).truncate().child(o.label)))))
@@ -1131,7 +1133,7 @@ export default class ClaudeChat extends View {
   }
 
   textButton(p, id, label, fn) {
-    return div().id(id).px(10).py(5).rounded(8).text_size(13).text_color(p.dim).cursor_pointer()
+    return div().id(id).px(10).py(5).rounded(8).text_size(T.foot).text_color(p.dim).cursor_pointer()
       .hover((s) => s.bg(p.hover).text_color(p.text)).on_click(fn).child(label);
   }
 
@@ -1140,28 +1142,32 @@ export default class ClaudeChat extends View {
     const working = st === "working";
     const empty = !this.box.value().trim() && !this.files.length;
     const zoomed = this.myPane()?.zoomed;
-    const iconButton = (id, icon, tip, fn) => div().id(id).p(6).rounded(8).text_color(p.dim)
-      .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip(tip).on_click(fn).child(svg(icon).size(16));
+    const iconButton = (id, icon, tip, fn) => div().id(id).size(36).flex_none().flex().items_center().justify_center()
+      .rounded(10).text_color(p.dim).cursor_pointer()
+      .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip(tip).on_click(fn).child(svg(icon).size(isz(16)));
+    // As in the desktop app: nothing on the right while the box is empty and Claude is idle.
     const action = working && empty
-      ? div().id("cc-stop").size(32).rounded(16).flex().items_center().justify_center().bg(p.send).text_color(p.sendText)
-        .cursor_pointer().tooltip("Stop").on_click((_e, cx) => this.stop(cx)).child(svg(OWN("stop")).size(14))
-      : div().id("cc-send").size(32).rounded(16).flex().items_center().justify_center()
-        .bg(empty ? p.off : p.send).text_color(p.sendText).when(!empty, (el) => el.cursor_pointer())
-        .tooltip("Send").on_click((_e, cx) => this.send(cx)).child(svg(OWN("arrow-up")).size(16));
+      ? div().id("cc-stop").size(36).flex_none().rounded(18).flex().items_center().justify_center().bg(p.send).text_color(p.sendText)
+        .cursor_pointer().tooltip("Stop").on_click((_e, cx) => this.stop(cx)).child(svg(OWN("stop")).size(isz(13)))
+      : empty ? null
+      : div().id("cc-send").size(36).flex_none().rounded(18).flex().items_center().justify_center()
+        .bg(p.send).text_color(p.sendText).cursor_pointer()
+        .tooltip("Send").on_click((_e, cx) => this.send(cx)).child(svg(OWN("arrow-up")).size(isz(15)));
     return h_flex().id("cc-composer").w_full().flex_none().justify_center().px(28).pt(6).pb(12)
       .on_key_down((e, cx) => this.composerKey(e, cx))
       .child(v_flex().w_full().max_w(COLUMN).gap(6)
         .when(this.sugg.length > 0, (el) => el.child(this.suggestions(p)))
-        .child(v_flex().id("cc-field").px(16).pt(14).pb(10).gap(8).rounded(22).bg(p.field).border(1).border_color(p.fieldLine)
+        // One row, as in the desktop app: + on the left, the text, then the buttons. 56 px tall,
+        // 17.5 px corners (its 14 px at 125%).
+        .child(v_flex().id("cc-field").px(10).py(10).gap(8).rounded(17.5).bg(p.field).border(1).border_color(p.fieldLine)
           .on_drop((e, cx) => this.addFiles(e.paths ?? [], cx))
-          .when(this.files.length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).children(this.files.map((f, i) =>
+          .when(this.files.length > 0, (el) => el.child(h_flex().px(4).flex_wrap().gap(6).children(this.files.map((f, i) =>
             this.fileChip(p, `cf-${i}`, f, p.bubble, (_e, cx) => { this.files.splice(i, 1); cx.notify(); })))))
-          .child(Textarea.new(this.box).w_full().bg(p.field).border(0).p(0).text_size(16).text_color(p.text))
-          .child(h_flex().items_center().gap(2)
+          .child(h_flex().items_end().gap(6)
             .child(iconButton("cc-attach", ICON("plus"), "Attach files", (_e, cx) => this.attach(cx)))
+            .child(div().flex_1().min_w(0).py(6).child(Textarea.new(this.box).w_full().bg(p.field).border(0).p(0).text_size(T.prose).text_color(p.text)))
             .child(iconButton("cc-term", ICON("terminal"), zoomed ? "Show the terminal beside the chat" : "Chat only", () => this.toggleTerminal()))
-            .child(div().flex_1())
-            .child(action)))
+            .when(Boolean(action), (el) => el.child(action))))
         .child(this.footer(p, cx)));
   }
 
@@ -1172,8 +1178,8 @@ export default class ClaudeChat extends View {
         .when(i === this.sugIdx, (el) => el.bg(p.bubble))
         .hover((s) => s.bg(p.bubble))
         .on_click((_e, cx) => this.complete(c.name, cx))
-        .child(div().flex_none().text_size(14).text_color(p.text).child(c.name))
-        .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(p.faint).child(c.desc ?? ""))));
+        .child(div().flex_none().text_size(T.body).text_color(p.text).child(c.name))
+        .child(div().flex_1().min_w(0).truncate().text_size(T.foot).text_color(p.faint).child(c.desc ?? ""))));
   }
 
   // Under the reply box, as in the desktop app: model and effort, mode, and the context ring.
@@ -1181,16 +1187,17 @@ export default class ClaudeChat extends View {
     const s = this.usage?.session;
     const cur = this.current();
     const model = cur.model;
-    const effort = cur.ultracode ? "Ultracode" : EFFORT[cur.effort];
+    const effort = EFFORT[cur.effort];
     const pct = s?.context_window?.used_percentage;
-    return h_flex().relative().px(6).gap(14).items_center().justify_end().text_size(13).text_color(p.dim)
+    return h_flex().relative().px(6).gap(14).items_center().justify_end().text_size(T.foot).text_color(p.dim)
       .when(Boolean(model), (el) => el.child(h_flex().id("cc-model").gap(5).px(6).py(2).rounded(6).items_center().cursor_pointer()
         .hover((s) => s.bg(p.hover)).tooltip("Model and effort for this session")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { this.menu = this.menu === "model" ? null : "model"; this.usageOpen = false; cx.notify(); })
         .child(div().text_color(p.text).child(model))
         .when(Boolean(effort), (el) => el.child(div().child(effort)))
-        .child(svg(ICON("chevron-down")).size(12).text_color(p.faint))))
+        // As in the desktop app: "Opus 5.5  Max · Ultracode", the last in its own color.
+        .when(Boolean(cur.ultracode), (el) => el.child(div().text_color(p.ultra).child("\u00b7 Ultracode")))))
       .when(Boolean(this.mode), (el) => el.child(div().id("cc-mode").px(6).py(2).rounded(6).cursor_pointer()
         .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip("Change mode (Shift+Tab)")
         .on_click((_e, cx) => this.keys(cx, "shift+tab")).child(this.mode)))
@@ -1212,11 +1219,11 @@ export default class ClaudeChat extends View {
       .when(idle, (el) => el.cursor_pointer().hover((s) => s.bg(p.bubble)).on_click((_e, cx) => this.setUltracode(cx, !on)))
       .child(h_flex().gap(10).items_center()
         .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().text_size(14).text_color(idle ? p.text : p.dim).child("Ultracode"))
-          .child(div().text_size(12.5).text_color(p.faint).child("Plans and runs agents in parallel")))
+          .child(div().text_size(T.body).text_color(idle ? p.text : p.dim).child("Ultracode"))
+          .child(div().text_size(T.foot).text_color(p.faint).child("Plans and runs agents in parallel")))
         .child(h_flex().w(30).h(18).flex_none().px(2).rounded(9).items_center()
           .bg(on ? p.text : p.seg).when(on, (el) => el.justify_end()).child(knob)))
-      .when(Boolean(note) && !on, (el) => el.child(div().text_size(12).text_color(p.warn)
+      .when(Boolean(note) && !on, (el) => el.child(div().text_size(T.cap).text_color(p.warn)
         .child(/dynamic workflows/i.test(note ?? "") ? "Needs Dynamic workflows. Turn it on in the terminal with /config." : note)));
   }
 
@@ -1228,11 +1235,11 @@ export default class ClaudeChat extends View {
     const item = (m, i) => h_flex().id(`mm-${i}`).px(10).py(7).gap(10).rounded(8).items_center()
       .when(idle, (el) => el.cursor_pointer().hover((s) => s.bg(p.bubble)).on_click((_e, cx) => this.chooseModel(cx, m.name)))
       .child(v_flex().flex_1().min_w(0).gap(1)
-        .child(div().text_size(14).text_color(idle ? p.text : p.dim).child(m.name))
-        .child(div().text_size(12.5).text_color(p.faint).truncate().child(m.note)))
-      .child(div().w(16).flex_none().when(cur.model === m.name, (el) => el.child(svg(ICON("check")).size(15).text_color(p.text))));
+        .child(div().text_size(T.body).text_color(idle ? p.text : p.dim).child(m.name))
+        .child(div().text_size(T.foot).text_color(p.faint).truncate().child(m.note)))
+      .child(div().w(16).flex_none().when(cur.model === m.name, (el) => el.child(svg(ICON("check")).size(isz(15)).text_color(p.text))));
     const levels = h_flex().p(3).gap(2).rounded(8).bg(p.bubble).children(EFFORTS.map((lv) => div().id(`me-${lv}`).flex_1().py(4).rounded(6)
-      .flex().justify_center().text_size(12.5)
+      .flex().justify_center().text_size(T.foot)
       .text_color(lv === cur.effort && !cur.ultracode ? p.text : p.dim)
       .when(lv === cur.effort && !cur.ultracode, (el) => el.bg(p.seg))
       .when(idle && (lv !== cur.effort || cur.ultracode), (el) => el.cursor_pointer().hover((s) => s.text_color(p.text)).on_click((_e, cx) => this.chooseEffort(cx, lv)))
@@ -1242,9 +1249,9 @@ export default class ClaudeChat extends View {
       .on_mouse_down_out((_e, cx) => { this.menu = null; cx.notify(); })
       .children(MODELS.map(item))
       .child(div().h(1).mx(4).my(4).bg(p.line))
-      .child(v_flex().px(10).py(4).gap(8).child(div().text_size(12).text_color(p.faint).child("Effort")).child(levels))
+      .child(v_flex().px(10).py(4).gap(8).child(div().text_size(T.cap).text_color(p.faint).child("Effort")).child(levels))
       .child(this.ultracodeRow(p, cur, idle))
-      .child(div().px(10).pt(8).pb(4).text_size(12).text_color(p.faint)
+      .child(div().px(10).pt(8).pb(4).text_size(T.cap).text_color(p.faint)
         .child(this.changing ? "Changing…" : idle ? "Applies to this session only. New sessions keep your default." : "You can change these when Claude finishes."));
   }
 
@@ -1273,11 +1280,11 @@ export default class ClaudeChat extends View {
     const s = this.usage?.session;
     const limits = this.usage?.plan?.rate_limits;
     const ctx = s?.context_window;
-    const head = (label, value) => h_flex().justify_between().text_size(13.5)
+    const head = (label, value) => h_flex().justify_between().text_size(T.code)
       .child(div().text_color(p.text).child(label))
       .child(div().text_color(p.dim).child(value));
-    const note = (text) => div().text_size(12.5).text_color(p.faint).child(text);
-    const section = (title) => div().pt(4).text_size(12).text_color(p.faint).child(title);
+    const note = (text) => div().text_size(T.foot).text_color(p.faint).child(text);
+    const section = (title) => div().pt(4).text_size(T.cap).text_color(p.faint).child(title);
     const blocks = [];
     blocks.push(section("Context"));
     if (ctx?.used_percentage != null) {
@@ -1311,9 +1318,9 @@ export default class ClaudeChat extends View {
 
   render(cx) {
     const p = pal();
-    const root = v_flex().size_full().min_h(0).bg(p.bg).font_family(FONT).text_color(p.text);
+    const root = v_flex().size_full().min_h(0).bg(p.bg).font_family(uiFont()).text_color(p.text);
     if (!this.sid()) {
-      return root.items_center().justify_center().child(div().text_size(14).text_color(p.dim).child("No session to show."));
+      return root.items_center().justify_center().child(div().text_size(T.body).text_color(p.dim).child("No session to show."));
     }
     const rows = [];
     const turns = this.turns();
@@ -1323,9 +1330,9 @@ export default class ClaudeChat extends View {
       rows.push(this.row(h_flex().justify_center().pt(20).child(
         this.textButton(p, "cc-earlier", `Show earlier messages (${from})`, (_e, cx) => { this.turnsShown += TURNS_SHOWN; cx.notify(); }))));
     }
-    if (!this.loaded) rows.push(this.row(div().pt(40).text_size(14).text_color(p.dim).child("Loading the conversation…")));
+    if (!this.loaded) rows.push(this.row(div().pt(40).text_size(T.body).text_color(p.dim).child("Loading the conversation…")));
     else if (!turns.length && st !== "blocked" && st !== "working" && !this.pending.length) {
-      rows.push(this.row(div().pt(40).text_size(14).text_color(p.dim).child(this.error ?? "The conversation starts with your first message.")));
+      rows.push(this.row(div().pt(40).text_size(T.body).text_color(p.dim).child(this.error ?? "The conversation starts with your first message.")));
     }
     turns.slice(from).forEach((t, i) => {
       const last = from + i === turns.length - 1;
@@ -1341,14 +1348,14 @@ export default class ClaudeChat extends View {
       const start = this.turnStart();
       const step = a ? [a.doing ?? a.verb, a.detail].filter(Boolean).join(" · ") : null;
       rows.push(this.row(v_flex().pt(16).gap(4)
-        .child(h_flex().id("cc-working").gap(8).items_center().text_size(15.5).text_color(p.dim).cursor_pointer()
+        .child(h_flex().id("cc-working").gap(8).items_center().text_size(T.prose).text_color(p.dim).cursor_pointer()
           .hover((s) => s.text_color(p.text))
           .on_click((_e, cx) => { this.activityOpen = !this.activityOpen; cx.notify(); })
-          .child(svg(OWN("thinking")).size(16).flex_none().text_color(p.accent).spin(1400))
+          .child(svg(OWN("thinking")).size(isz(16)).flex_none().text_color(p.accent).spin(1400))
           .child(div().child("Thinking"))
           .when(start != null, (el) => el.child(div().text_color(p.faint).child(elapsed(Date.now() - start))))
-          .child(svg(ICON(this.activityOpen ? "chevron-down" : "chevron-right")).size(13).flex_none().text_color(p.faint)))
-        .when(this.activityOpen && Boolean(step), (el) => el.child(div().pl(24).text_size(13.5).text_color(p.faint).child(step)))));
+          .child(svg(ICON(this.activityOpen ? "chevron-down" : "chevron-right")).size(isz(13)).flex_none().text_color(p.faint)))
+        .when(this.activityOpen && Boolean(step), (el) => el.child(div().pl(24).text_size(T.code).text_color(p.faint).child(step)))));
     } else if (st === "blocked") rows.push(this.row(this.ask(p)));
     rows.push(div().h(24).flex_none());
     if (this.toEnd) {

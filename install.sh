@@ -46,7 +46,8 @@ EOF
 
 if [ "${1:-}" = "--uninstall" ]; then
   [ -n "$herdr" ] && "$herdr" do layout.switch '{"name":"main"}' >/dev/null 2>&1 || true
-  rm -f "$bin/herdr-claude" "${app:?}/layouts/claude.json"
+  rm -f "$bin/herdr-claude" "${app:?}/layouts/claude.json" "${app:?}"/fonts/AnthropicInterface-*.ttf
+  rm -rf "${app:?}/claude-icons" "$HOME/.claude/herdr-look"
   for m in $mods; do rm -rf "${app:?}/mods/$m"; done
   statusline remove
   echo "Removed. Your sessions and transcripts were not touched."
@@ -74,6 +75,12 @@ echo "  copied the mods and the layout"
 [ -d "$backup" ] && echo "  earlier copies are in $backup"
 
 statusline add
+
+# The desktop app's font and icons, built from the Claude app on this computer (nothing of
+# Anthropic's ships in this repo). Without the app the views use the system font.
+if [ -d /Applications/Claude.app ] || [ -d "$HOME/Applications/Claude.app" ]; then
+  "$bin/herdr-claude" look | sed 's/^/  /' || echo "  couldn't build the desktop font and icons: run herdr-claude look to retry"
+fi
 
 if "$herdr" do layout.switch '{"name":"claude"}' >/dev/null 2>&1; then
   echo "Done. Herdr now shows the claude layout."

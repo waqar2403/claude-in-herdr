@@ -904,6 +904,103 @@ def cmd_config(args):
         sys.exit(f"unknown: config {sub}")
 
 
+
+# ---- look: the desktop app's own fonts and icons, built from the installed Claude app -----------
+# Nothing of Anthropic's is shipped with this repo: this reads the app on this computer and writes
+# Herdr-ready copies (fixed-weight fonts, one SVG per icon) next to Herdr's settings.
+
+LOOK_DIR = os.path.join(HOME, ".claude", "herdr-look")
+HERDR_FONTS = os.path.join(HOME, ".config", "herdr-app", "fonts")
+HERDR_ICONS = os.path.join(HOME, ".config", "herdr-app", "claude-icons")
+ICONS = {
+    "plus": 0xE001, "search": 0xE0D3, "code": 0xE048, "chevron-down": 0xE027, "chevron-right": 0xE02A,
+    "chevron-left": 0xE029, "chevron-up": 0xE02B, "more": 0xE061, "mic": 0xE0AB, "voice": 0xE108,
+    "copy": 0xE017, "pencil": 0xE064, "undo": 0xE185, "branch": 0xE078, "folder": 0xE072,
+    "settings": 0xE0D6, "sidebar": 0xE0DD, "check": 0xE03B, "arrow-up": 0xE013, "arrow-down": 0xE009,
+    "stop": 0xE0EC, "terminal": 0xE051, "file": 0xE06C, "archive": 0xE008, "pin": 0xE0BD,
+    "pin-off": 0xE0BF, "spinner": 0xE0E5, "laptop": 0xE093, "monitor": 0xE053, "plug": 0xE0C5,
+    "clock": 0xE043, "warning": 0xE109, "x": 0xE10F, "globe": 0xE082, "new-session": 0xE057,
+    "projects": 0xE0C9, "artifacts": 0xE056, "share": 0xE0DA, "list": 0xE09C, "panel-right": 0xE17B,
+    "image": 0xE08C, "brain": 0xE0A8, "folder-plus": 0xE074, "layers": 0xE0C9, "server": 0xE05C,
+    "external": 0xE00E, "trash": 0xE101, "user": 0xE104, "help": 0xE088, "bolt": 0xE098,
+}
+LOOK_SCRIPT = r"""
+import json, os, struct, sys
+from fontTools.ttLib import TTFont
+from fontTools.varLib import instancer
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.pens.transformPen import TransformPen
+app, fonts_out, icons_out, icons = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+asar = os.path.join(app, "Contents", "Resources", "app.asar")
+f = open(asar, "rb"); f.seek(12); n = struct.unpack("<I", f.read(4))[0]
+header = json.loads(f.read(n).decode()); base = (16 + n + 3) & ~3
+def find(prefix):
+    node = header
+    for part in "/.vite/renderer/main_window/assets".strip("/").split("/"):
+        node = node["files"][part]
+    for name, v in node["files"].items():
+        if name.startswith(prefix) and name.endswith(".woff2"):
+            f.seek(base + int(v["offset"])); return f.read(v["size"])
+    sys.exit(f"{prefix} not found in the Claude app")
+import io
+def named(font, fam, style, w):
+    nm = font["name"]
+    for rec in list(nm.names):
+        if rec.nameID in (16, 17, 21, 22, 25): nm.removeNames(nameID=rec.nameID)
+    bold = style == "Bold"
+    for nid, val in ((1, fam if style in ("Regular", "Bold") else f"{fam} {style}"), (2, "Bold" if bold else "Regular"),
+                     (4, f"{fam} {style}"), (6, fam.replace(" ", "") + "-" + style), (16, fam), (17, style)):
+        nm.setName(val, nid, 3, 1, 0x409); nm.setName(val, nid, 1, 0, 0)
+    font["OS/2"].usWeightClass = w
+    font["OS/2"].fsSelection = (font["OS/2"].fsSelection & ~0b1100001) | (0b100000 if bold else 0b1000000)
+    font["head"].macStyle = 1 if bold else 0
+os.makedirs(fonts_out, exist_ok=True)
+ui = find("AnthropicInterface-Variable")
+for w, style in ((400, "Regular"), (500, "Medium"), (600, "Semibold"), (700, "Bold")):
+    font = TTFont(io.BytesIO(ui)); font.flavor = None
+    inst = instancer.instantiateVariableFont(font, {"wght": w, "GRAD": 0, "opsz": 14})
+    named(inst, "Anthropic Interface", style, w)
+    inst.save(os.path.join(fonts_out, f"AnthropicInterface-{style}.ttf"))
+ic = TTFont(io.BytesIO(find("anthropicons-variable"))); ic.flavor = None
+ic = instancer.instantiateVariableFont(ic, {"wght": 400, "opsz": 20})
+cmap, gs = ic.getBestCmap(), ic.getGlyphSet()
+asc, desc = ic["hhea"].ascent, ic["hhea"].descent
+os.makedirs(icons_out, exist_ok=True)
+for name, cp in icons.items():
+    g = cmap.get(cp)
+    if not g: continue
+    # The icons are drawn centred in the em square, within its middle 80% at most: trimming
+    # 8% each side makes them fill an icon box the way the views' other icons do.
+    upm = ic["head"].unitsPerEm; cut = upm * 8 // 100
+    pen = SVGPathPen(gs); gs[g].draw(TransformPen(pen, (1, 0, 0, -1, 0, upm)))
+    adv = gs[g].width
+    open(os.path.join(icons_out, name + ".svg"), "w").write(
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{(adv - upm) / 2 + cut} {cut} {upm - 2 * cut} {upm - 2 * cut}"><path fill="currentColor" d="{pen.getCommands()}"/></svg>')
+json.dump(sorted(icons), open(os.path.join(icons_out, "manifest.json"), "w"))
+print(f"fonts: Anthropic Interface (4 weights) in {fonts_out}")
+print(f"icons: {len(icons)} in {icons_out}")
+"""
+
+
+def cmd_look(args):
+    """Build the desktop app's fonts and icons for Herdr from the installed Claude app."""
+    app = next((a for a in ("/Applications/Claude.app", os.path.join(HOME, "Applications", "Claude.app")) if os.path.isdir(a)), None)
+    if not app:
+        sys.exit("The Claude desktop app isn't installed: the views use the system font and their own icons.")
+    venv = os.path.join(LOOK_DIR, "venv")
+    py = os.path.join(venv, "bin", "python")
+    if not os.path.exists(py):
+        print("Setting up fontTools (one time)...")
+        subprocess.run([sys.executable, "-m", "venv", venv], check=True)
+        subprocess.run([py, "-m", "pip", "install", "-q", "--disable-pip-version-check", "fonttools", "brotli"], check=True)
+    r = subprocess.run([py, "-I", "-W", "ignore", "-c", LOOK_SCRIPT, app, HERDR_FONTS, HERDR_ICONS, json.dumps(ICONS)], stderr=subprocess.PIPE, text=True)
+    if r.returncode:
+        print(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "failed", file=sys.stderr)
+    if r.returncode:
+        sys.exit(r.returncode)
+    print("Restart Herdr, or change its theme once, to load the fonts.")
+
+
 def read_json(path):
     try:
         return json.load(open(path))
@@ -1190,7 +1287,7 @@ def main():
      "set": cmd_set, "rename": cmd_rename, "search": cmd_search, "chat": cmd_chat,
      "statusline": cmd_statusline, "usage": cmd_usage, "terminals": cmd_terminals,
      "commands": cmd_commands, "paste-image": cmd_paste_image, "account": cmd_account,
-     "launch": cmd_launch, "config": cmd_config}.get(
+     "launch": cmd_launch, "config": cmd_config, "look": cmd_look}.get(
         cmd, lambda _: sys.exit(f"unknown command {cmd}\n{__doc__}"))(rest)
 
 

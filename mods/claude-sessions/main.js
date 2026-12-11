@@ -21,6 +21,7 @@ import {
 } from "herdr";
 import * as fs from "fs/promises";
 import { initSettings, renderSettings } from "./settings.js";
+import { T, uiFont, loadIcons, icon, isz } from "./look.js";
 
 const HELPER = () => `${home()}/.local/bin/herdr-claude`;
 const REFRESH_MS = 20000;
@@ -40,21 +41,20 @@ async function log(line) {
 const SHELLS = new Set(["zsh", "bash", "fish", "sh", "dash", "ksh", "nu", "pwsh"]);
 const TAB_NAME_MAX = 40; // the same cut as herdr-claude, so both find each other's tabs
 const WIDTH = 320;
-const FONT = ".SystemUIFont";
-const ICON = (name) => `mods/workspace-chrome/${name}.svg`;
-const OWN = (name) => `mods/claude-sessions/${name}.svg`;
+const ICON = (name) => icon(name, `mods/workspace-chrome/${name}.svg`);
+const OWN = (name) => icon(name, `mods/claude-sessions/${name}.svg`);
 const sleep = (cx, ms) => new Promise((r) => cx.timer.after(ms, () => r()));
 
-// Taken from the Claude desktop sidebar (dark); the light set follows the same steps.
+// Measured from the Claude desktop sidebar (dark); light uses the app's own light values.
 const PALETTE = {
-  dark: { bg: "#2a2a2b", text: "#f2f2f2", dim: "#ababab", faint: "#858589", hover: "#3a3a3c", selected: "#4f4f50", popover: "#323234", line: "#414144", track: "#4a4a4c", warn: "#d9a35b", low: "#ec6f6a" },
-  light: { bg: "#f3f3f2", text: "#1d1d1f", dim: "#6e6e73", faint: "#98989d", hover: "#e5e5e4", selected: "#d8d8d7", popover: "#ffffff", line: "#dcdcdb", track: "#dcdcdb", warn: "#b7791f", low: "#cf222e" },
+  dark: { bg: "#262627", text: "#efefef", dim: "#939292", faint: "#6f6f70", hover: "#333334", selected: "#464647", popover: "#303030", line: "#3b3b3c", track: "#3b3b3c", warn: "#d99f38", low: "#f49090" },
+  light: { bg: "#fafafa", text: "#1a1a1a", dim: "#666666", faint: "#8a8a8a", hover: "#efefef", selected: "#e3e3e3", popover: "#ffffff", line: "#e3e3e3", track: "#e3e3e3", warn: "#895902", low: "#a42528" },
 };
 const pal = () => PALETTE[settings()?.dark === false ? "light" : "dark"];
 
-// Sizes (px), from the same screenshot: 40 px rows 4 px apart, 12 px from the sidebar's
-// edges, text 13 px inside the row, groups 24 px apart.
-const ROW = 40, GAP = 4, EDGE = 12, INSET = 13, RADIUS = 10, TEXT = 15.5, HEAD = 13.5;
+// Sizes (px), measured from the desktop sidebar: 41 px rows 4 px apart, 11 px from the
+// sidebar's edges, text 13 px inside the row, groups 24 px apart.
+const ROW = 41, GAP = 4, EDGE = 11, INSET = 13, RADIUS = 12, TEXT = T.body, HEAD = T.foot;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -261,6 +261,7 @@ const dots = (color) => h_flex().gap(2.5).items_center().children([0, 1, 2].map(
 
 export default class ClaudeSessions extends View {
   init(_props, cx) {
+    cx.spawn(async (cx) => { await loadIcons(); cx.notify(); });
     const p = props() ?? {};
     this.mode = p.bar ? "bar" : p.menu ? "menu" : p.rename ? "rename" : p.settings ? "settings" : "list";
     if (this.mode === "rename") return this.initRename(p.rename);
@@ -429,14 +430,14 @@ export default class ClaudeSessions extends View {
       .rounded(RADIUS)
       .items_center()
       .bg(p.hover)
-      .child(svg(ICON("search")).size(14).flex_none().text_color(p.dim))
-      .child(Input.new(this.search).flex_1().h(30).bg(p.hover).text_size(14).text_color(p.text))
+      .child(svg(ICON("search")).size(isz(14)).flex_none().text_color(p.dim))
+      .child(Input.new(this.search).flex_1().h(30).bg(p.hover).text_size(T.body).text_color(p.text))
       .when(this.query.length > 0, (el) => el.child(
         div().id("cs-search-clear").flex_none().p(3).rounded(5).text_color(p.dim)
           .hover((s) => s.bg(p.selected).text_color(p.text))
           .tooltip("Clear")
           .on_click((_e, cx) => this.clearSearch(cx))
-          .child(svg(ICON("x")).size(12))));
+          .child(svg(ICON("x")).size(isz(12)))));
   }
 
   loadPlan(cx) {
@@ -621,7 +622,7 @@ export default class ClaudeSessions extends View {
   }
 
   status(t, p, st, id) {
-    if (st === "working") return svg(ICON("spinner")).size(13).flex_none().text_color(p.dim).spin(900);
+    if (st === "working") return svg(ICON("spinner")).size(isz(13)).flex_none().text_color(p.dim).spin(900);
     if (st === "blocked") return div().id(`st-${id}`).size(8).mx(2).flex_none().rounded(4).bg(t.blocked).tooltip("Needs you");
     if (st === "done") return div().id(`st-${id}`).size(8).mx(2).flex_none().rounded(4).bg(t.done ?? p.text).tooltip("Finished");
     return div().id(`st-${id}`).size(7).mx(2).flex_none().rounded(4).border(1.5).border_color(p.faint).tooltip("Open in a tab");
@@ -642,7 +643,7 @@ export default class ClaudeSessions extends View {
       : term
         ? this.status(t, p, st, r.id)
         : elsewhere
-          ? div().id(`away-${r.id}`).flex_none().text_color(p.faint).tooltip("Open in the desktop app or another terminal").child(svg(ICON("monitor")).size(14))
+          ? div().id(`away-${r.id}`).flex_none().text_color(p.faint).tooltip("Open in the desktop app or another terminal").child(svg(ICON("monitor")).size(isz(14)))
           : null;
     return h_flex()
       .id(`cs-${r.id}`)
@@ -663,7 +664,7 @@ export default class ClaudeSessions extends View {
       })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.menu(r, term); })
       .on_click(() => this.open(r, term))
-      .child(div().flex_1().min_w(0).truncate().text_size(TEXT).text_color(p.text).child(r.title))
+      .child(div().flex_1().min_w(0).truncate().text_size(TEXT).text_color(selected || this.hovered === r.id ? p.text : p.dim).child(r.title))
       .when(Boolean(right), (el) => el.child(right));
   }
 
@@ -687,16 +688,16 @@ export default class ClaudeSessions extends View {
       })
       .on_click((_e, cx) => { if (!g.open) this.toggle(g.key, cx); })
       .child(div().min_w(0).truncate().text_size(HEAD).text_color(hovered ? p.text : p.dim).child(g.label))
-      .when(!g.open, (el) => el.child(svg(ICON(closed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(hovered ? p.text : p.dim)))
-      .when(Boolean(g.open), (el) => el.child(div().text_size(12).text_color(p.faint).child(String(g.count))))
-      .when(closed && g.count > 0, (el) => el.child(div().text_size(12).text_color(p.faint).child(String(g.count))))
+      .when(!g.open, (el) => el.child(svg(ICON(closed ? "chevron-right" : "chevron-down")).size(isz(12)).flex_none().text_color(hovered ? p.text : p.dim)))
+      .when(Boolean(g.open), (el) => el.child(div().text_size(T.cap).text_color(p.faint).child(String(g.count))))
+      .when(closed && g.count > 0, (el) => el.child(div().text_size(T.cap).text_color(p.faint).child(String(g.count))))
       .child(div().flex_1())
       .when(hovered && Boolean(g.folder), (el) => el.child(
         div().id(`g-new-${g.key}`).flex_none().p(4).rounded(6).text_color(p.dim)
           .hover((s) => s.bg(p.hover).text_color(p.text))
           .tooltip(`New session in ${g.label}`)
           .on_click((_e, cx) => { cx.stop_propagation(); newSession(g.folder); })
-          .child(svg(ICON("plus")).size(14))));
+          .child(svg(ICON("plus")).size(isz(14)))));
   }
 
   groups(rows, shownFolder) {
@@ -750,15 +751,15 @@ export default class ClaudeSessions extends View {
       .hover((s) => s.bg(p.hover))
       .tooltip(folder ? `New session in ${folderLabel(folder)}` : "Open a space first")
       .on_click(() => { if (folder) newSession(folder); })
-      .child(svg(ICON("square-pen")).size(16).flex_none().text_color(p.text))
+      .child(svg(ICON("square-pen")).size(isz(16)).flex_none().text_color(p.text))
       .child("New session");
   }
 
   note(p, text, action) {
     return v_flex().gap(4)
-      .child(div().px(INSET).py(6).text_size(13).text_color(p.dim).child(text))
+      .child(div().px(INSET).py(6).text_size(T.foot).text_color(p.dim).child(text))
       .when(Boolean(action), (el) => el.child(
-        h_flex().id("note-action").h(32).px(INSET).gap(8).rounded(8).items_center().text_size(13.5).text_color(p.text)
+        h_flex().id("note-action").h(32).px(INSET).gap(8).rounded(8).items_center().text_size(T.body).text_color(p.text)
           .cursor_pointer().hover((s) => s.bg(p.hover)).on_click(action.run)
           .child(action.label)));
   }
@@ -766,12 +767,12 @@ export default class ClaudeSessions extends View {
   renderList(cx) {
     const t = theme();
     const p = pal();
-    const root = v_flex().size_full().min_h(0).bg(p.bg).font_family(FONT).text_color(p.text);
+    const root = v_flex().size_full().min_h(0).bg(p.bg).font_family(uiFont()).text_color(p.text);
     const space = spaces().find((s) => s.id === focused()?.space) ?? spaces().find((s) => s.active);
     const shownFolder = space && !space.machine ? trim(space.folder) : null;
     if (narrow()) {
       const icon = (id, name, tip, fn) => div().id(id).p(6).rounded(8).text_color(p.dim)
-        .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip(tip).on_click(fn).child(svg(ICON(name)).size(16));
+        .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip(tip).on_click(fn).child(svg(ICON(name)).size(isz(16)));
       return root.items_center().pt(6).gap(4)
         .child(icon("cs-side-rail", "panel-left", "Show sidebar", toggleSidebar))
         .child(icon("cs-new-rail", "square-pen", "New session", () => { if (shownFolder) newSession(shownFolder); }));
@@ -785,7 +786,7 @@ export default class ClaudeSessions extends View {
     };
     const q = this.query.trim();
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-    const hint = (text) => div().h(32).flex_none().px(INSET).flex().items_center().text_size(13).text_color(p.faint).child(text);
+    const hint = (text) => div().h(32).flex_none().px(INSET).flex().items_center().text_size(T.foot).text_color(p.faint).child(text);
 
     let body;
     if (this.error) {
@@ -822,7 +823,7 @@ export default class ClaudeSessions extends View {
       for (const g of this.groups(this.rows, shownFolder)) {
         items.push(this.header(t, p, g));
         if (this.isCollapsed(g.key)) continue;
-        if (!g.rows.length) items.push(div().h(ROW).flex_none().px(INSET).flex().items_center().text_size(13).text_color(p.faint).child("No sessions yet"));
+        if (!g.rows.length) items.push(div().h(ROW).flex_none().px(INSET).flex().items_center().text_size(T.foot).text_color(p.faint).child("No sessions yet"));
         for (const [r, depth] of this.ordered(g.rows)) items.push(this.row(t, p, r, ctx, depth));
       }
       body = v_flex().id("cs-list").flex_1().min_h(0).px(EDGE).pb(12).gap(GAP).overflow_y_scrollbar().children(items);
@@ -835,9 +836,9 @@ export default class ClaudeSessions extends View {
         .child(this.activeAccount()
           ? this.accountButton(p)
           : h_flex().id("cs-settings").h(34).px(INSET).gap(10).flex_1().rounded(8).items_center().cursor_pointer()
-            .text_size(13.5).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
+            .text_size(T.body).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
             .on_click(() => run("app.settings"))
-            .child(svg(ICON("settings")).size(15).flex_none())
+            .child(svg(ICON("settings")).size(isz(15)).flex_none())
             .child("Settings"))
         .when(Boolean(this.plan?.rate_limits), (el) => el.child(this.planButton(p)))
         .when(this.planOpen && Boolean(this.plan?.rate_limits), (el) => el.child(this.planCard(p)))
@@ -857,9 +858,9 @@ export default class ClaudeSessions extends View {
       })
       .child(avatar(p, a, 28))
       .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(13.5).text_color(p.text).child(accountLabel(a)))
-        .child(div().truncate().text_size(12).text_color(p.faint).child(a.loggedIn ? a.plan ?? a.email ?? "Signed in" : "Not signed in")))
-      .child(svg(OWN("chevrons-up-down")).size(14).flex_none().text_color(p.faint));
+        .child(div().truncate().text_size(T.body).text_color(p.text).child(accountLabel(a)))
+        .child(div().truncate().text_size(T.cap).text_color(p.faint).child(a.loggedIn ? a.plan ?? a.email ?? "Signed in" : "Not signed in")))
+      .child(svg(OWN("chevrons-up-down")).size(isz(14)).flex_none().text_color(p.faint));
   }
 
   // Every account, the one in use checked; adding one; Herdr's settings, which the button
@@ -870,32 +871,32 @@ export default class ClaudeSessions extends View {
       .hover((s) => s.bg(p.hover)).on_click(fn)
       .child(left)
       .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(13.5).text_color(p.text).child(title))
-        .when(Boolean(sub), (el) => el.child(div().truncate().text_size(12).text_color(p.faint).child(sub))))
+        .child(div().truncate().text_size(T.body).text_color(p.text).child(title))
+        .when(Boolean(sub), (el) => el.child(div().truncate().text_size(T.cap).text_color(p.faint).child(sub))))
       .when(Boolean(right), (el) => el.child(right));
     const sub = (a) => !a.loggedIn ? "Not signed in. Click to sign in."
       : [a.displayName && a.email ? a.email : null, a.plan].filter(Boolean).join(" · ") || null;
     return v_flex().id("cs-accounts").absolute().left(EDGE).right(EDGE).bottom(64).p(6).gap(2)
       .rounded(14).bg(p.popover).border(1).border_color(p.line).shadow_lg()
       .on_mouse_down_out((_e, cx) => { this.accountsOpen = false; cx.notify(); })
-      .child(div().px(8).pt(6).pb(4).text_size(12).text_color(p.faint).child("Accounts"))
+      .child(div().px(8).pt(6).pb(4).text_size(T.cap).text_color(p.faint).child("Accounts"))
       .children(list.map((a) => row(`acct-${a.name}`, avatar(p, a, 28), accountLabel(a), sub(a),
-        a.active ? svg(ICON("check")).size(15).flex_none().text_color(p.text) : null,
+        a.active ? svg(ICON("check")).size(isz(15)).flex_none().text_color(p.text) : null,
         (_e, cx) => (a.active && a.loggedIn ? (this.accountsOpen = false, cx.notify()) : this.useAccount(cx, a)))))
       .child(row("acct-add", div().size(28).flex_none().rounded(14).border(1).border_color(p.line).flex().items_center().justify_center()
-        .child(svg(OWN("user-plus")).size(14).text_color(p.dim)), "Add another account", null, null, (_e, cx) => this.addAccount(cx)))
+        .child(svg(OWN("user-plus")).size(isz(14)).text_color(p.dim)), "Add another account", null, null, (_e, cx) => this.addAccount(cx)))
       .child(div().mx(8).my(4).h(1).bg(p.line))
       .child(h_flex().id("acct-claude-settings").h(36).px(8).gap(10).rounded(8).items_center().cursor_pointer()
-        .text_size(13.5).text_color(p.text).hover((s) => s.bg(p.hover))
+        .text_size(T.body).text_color(p.text).hover((s) => s.bg(p.hover))
         .on_click((_e, cx) => { this.accountsOpen = false; cx.notify(); openSettings(); })
-        .child(div().w(28).flex().justify_center().child(svg(ICON("settings")).size(15).text_color(p.dim)))
+        .child(div().w(28).flex().justify_center().child(svg(ICON("settings")).size(isz(15)).text_color(p.dim)))
         .child("Claude settings"))
       .child(h_flex().id("acct-settings").h(36).px(8).gap(10).rounded(8).items_center().cursor_pointer()
-        .text_size(13.5).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
+        .text_size(T.body).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
         .on_click((_e, cx) => { this.accountsOpen = false; cx.notify(); run("app.settings"); })
-        .child(div().w(28).flex().justify_center().child(svg(ICON("monitor")).size(15)))
+        .child(div().w(28).flex().justify_center().child(svg(ICON("monitor")).size(isz(15))))
         .child("Herdr settings"))
-      .child(div().px(8).pt(4).pb(6).text_size(12).text_color(p.faint)
+      .child(div().px(8).pt(4).pb(6).text_size(T.cap).text_color(p.faint)
         .child("New sessions start on the checked account. Every account sees the same sessions."));
   }
 
@@ -907,7 +908,7 @@ export default class ClaudeSessions extends View {
     const live = w && w.resets_at * 1000 > Date.now();
     const pct = live ? Math.round(w.used_percentage) : 0;
     return h_flex().id("cs-plan").h(34).px(10).gap(7).rounded(8).items_center().cursor_pointer()
-      .text_size(13).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
+      .text_size(T.foot).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
       .tooltip("Plan usage")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { this.planOpen = !this.planOpen; this.accountsOpen = false; if (this.planOpen) this.loadPlan(cx); cx.notify(); })
@@ -918,20 +919,20 @@ export default class ClaudeSessions extends View {
   planCard(p) {
     const limits = this.plan.rate_limits;
     const who = this.activeAccount();
-    const rows = [div().text_size(12).text_color(p.faint).truncate()
+    const rows = [div().text_size(T.cap).text_color(p.faint).truncate()
       .child(who ? `Plan usage \u00b7 ${who.email || accountLabel(who)}` : "Plan usage")];
     for (const [key, label] of [["five_hour", "Current session"], ["seven_day", "Weekly"]]) {
       const w = limits[key];
       const live = w && w.resets_at * 1000 > Date.now();
-      rows.push(h_flex().justify_between().text_size(13.5)
+      rows.push(h_flex().justify_between().text_size(T.body)
           .child(div().text_color(p.text).child(label))
           .child(div().text_color(p.dim).child(!w ? "\u2014" : `${live ? Math.round(w.used_percentage) : 0}%`)),
         bar(p, live ? w.used_percentage : 0),
-        div().text_size(12.5).text_color(p.faint)
+        div().text_size(T.foot).text_color(p.faint)
           .child(!w ? "Shows after Claude's next reply" : live ? resets(w.resets_at) : "A new window starts with your next message"));
     }
     const mins = Math.round((Date.now() / 1000 - (this.plan.received_at ?? 0)) / 60);
-    rows.push(div().pt(2).text_size(12).text_color(p.faint)
+    rows.push(div().pt(2).text_size(T.cap).text_color(p.faint)
       .child(mins < 1 ? "Updated just now" : `Updated ${ago(mins)} ago, when Claude last replied`));
     return v_flex().id("cs-plan-card").absolute().left(EDGE).right(EDGE).bottom(this.activeAccount() ? 64 : 52).p(16).gap(8)
       .rounded(14).bg(p.popover).border(1).border_color(p.line).shadow_lg()
@@ -946,11 +947,11 @@ export default class ClaudeSessions extends View {
     const button = (id, icon, tip, action) => div().id(id).p(6).rounded(7).text_color(p.dim)
       .hover((s) => s.bg(p.hover).text_color(p.text))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .tooltip(tip).on_click(action).child(svg(ICON(icon)).size(16));
+      .tooltip(tip).on_click(action).child(svg(ICON(icon)).size(isz(16)));
     // In the narrow rail the window buttons fill this bar; the list below has the toggle then.
     if (narrow()) return div().size_full().bg(p.bg);
     const mac = appWindow()?.platform === "macos";
-    return h_flex().size_full().bg(p.bg).font_family(FONT).items_center().gap(2).pl(mac ? 84 : 12).pr(EDGE)
+    return h_flex().size_full().bg(p.bg).font_family(uiFont()).items_center().gap(2).pl(mac ? 84 : 12).pr(EDGE)
       .child(button("bar-side", "panel-left", "Hide sidebar", toggleSidebar))
       .child(button("bar-search", "search", "Find a space or tab", () => run("mod.open", { name: "picker" })));
   }
@@ -971,9 +972,9 @@ export default class ClaudeSessions extends View {
       run("claude-sessions.refresh");
     };
     const item = (id, icon, label, fn) => h_flex().id(id).h(32).px(10).gap(10).rounded(7).items_center().cursor_pointer()
-      .text_size(13.5).text_color(p.text).hover((s) => s.bg(p.hover)).on_click(act(fn))
-      .child(svg(ICON(icon)).size(15).flex_none().text_color(p.dim)).child(label);
-    return v_flex().size_full().p(6).bg(p.popover).font_family(FONT)
+      .text_size(T.body).text_color(p.text).hover((s) => s.bg(p.hover)).on_click(act(fn))
+      .child(svg(ICON(icon)).size(isz(15)).flex_none().text_color(p.dim)).child(label);
+    return v_flex().size_full().p(6).bg(p.popover).font_family(uiFont())
       .child(item("m-rename", "square-pen", "Rename", () => openOverlay({
         mod: "claude-sessions", kind: "dialog", width: 420, height: 152,
         props: { rename: { id: m.id, title: m.title, tab: m.tab } },
@@ -981,9 +982,9 @@ export default class ClaudeSessions extends View {
       .child(item("m-pin", m.pinned ? "pin-off" : "pin", m.pinned ? "Unpin" : "Pin", () => helper(["set", m.id, m.pinned ? "unpin" : "pin"])))
       .child(item("m-archive", "archive", m.archived ? "Unarchive" : "Archive", () => helper(["set", m.id, m.archived ? "unarchive" : "archive"])))
       .when(Boolean(m.move), (el) => el.child(h_flex().id("m-move").h(32).px(10).gap(10).rounded(7).items_center().cursor_pointer()
-        .text_size(13.5).text_color(p.text).hover((s) => s.bg(p.hover))
+        .text_size(T.body).text_color(p.text).hover((s) => s.bg(p.hover))
         .on_click(act(() => { setShared("claude-sessions.continue", m.move); run("claude-sessions.continue"); }))
-        .child(svg(OWN("arrow-right-left")).size(15).flex_none().text_color(p.dim))
+        .child(svg(OWN("arrow-right-left")).size(isz(15)).flex_none().text_color(p.dim))
         .child(div().min_w(0).truncate().child(`Continue on ${m.move.label}`))))
       .when(Boolean(m.tab), (el) => el.child(item("m-close", "x", "Close tab", () => run("tab.close", { id: m.tab }))));
   }
@@ -1019,12 +1020,12 @@ export default class ClaudeSessions extends View {
     const p = pal();
     const t = theme();
     const button = (id, label, primary, fn) => h_flex().id(id).h(32).px(14).rounded(8).items_center().cursor_pointer()
-      .text_size(13.5).font_medium()
+      .text_size(T.body).font_medium()
       .bg(primary ? p.text : p.hover).text_color(primary ? p.bg : p.text)
       .hover((s) => s.opacity(0.88)).on_click(fn).child(label);
-    return v_flex().id("rename").size_full().p(18).gap(14).bg(p.popover).font_family(FONT).text_color(p.text)
-      .child(div().text_size(15).font_semibold().child("Rename session"))
-      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.accent).bg(p.bg).text_size(14).text_color(p.text))
+    return v_flex().id("rename").size_full().p(18).gap(14).bg(p.popover).font_family(uiFont()).text_color(p.text)
+      .child(div().text_size(T.body).font_semibold().child("Rename session"))
+      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.accent).bg(p.bg).text_size(T.body).text_color(p.text))
       .child(h_flex().gap(8).justify_end()
         .child(button("rn-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
         .child(button("rn-save", "Save", true, (_e, cx) => this.saveRename(cx))));
@@ -1034,7 +1035,7 @@ export default class ClaudeSessions extends View {
     if (this.mode === "bar") return this.renderBar();
     if (this.mode === "menu") return this.renderMenu();
     if (this.mode === "rename") return this.renderRename();
-    if (this.mode === "settings") return renderSettings(this, pal(), FONT, cx);
+    if (this.mode === "settings") return renderSettings(this, pal(), uiFont(), cx);
     return this.renderList(cx);
   }
 }

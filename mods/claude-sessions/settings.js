@@ -6,9 +6,10 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exec, home, props, closeOverlay, notify, run, theme } from "herdr";
+import { T, icon, isz } from "./look.js";
 
 const HELPER = () => `${home()}/.local/bin/herdr-claude`;
-const ICON = (name) => `mods/workspace-chrome/${name}.svg`;
+const ICON = (name) => icon(name, `mods/workspace-chrome/${name}.svg`);
 
 const PAGES = [
   ["general", "General", "settings"],
@@ -114,19 +115,19 @@ export function renderSettings(view, p, font, cx) {
   const s = view.cfg;
   if (!s.data && !s.loading) { s.loading = true; load(view, cx); if (s.page === "plugins") loadPlugins(view, cx); }
   const nav = (id, label, icon) => h_flex().id(`set-nav-${id}`).h(34).px(10).gap(10).rounded(8).items_center().cursor_pointer()
-    .text_size(13.5).text_color(s.page === id ? p.text : p.dim)
+    .text_size(T.body).text_color(s.page === id ? p.text : p.dim)
     .when(s.page === id, (el) => el.bg(p.selected)).hover((st) => st.bg(p.hover).text_color(p.text))
     .on_click((_e, cx) => { s.page = id; if (id === "plugins" && !s.plugins) loadPlugins(view, cx); cx.notify(); })
-    .child(svg(ICON(icon)).size(15).flex_none())
+    .child(svg(ICON(icon)).size(isz(15)).flex_none())
     .child(label);
   const side = v_flex().w(200).flex_none().h_full().p(12).gap(2).border_r(1).border_color(p.line)
-    .child(div().px(10).pt(6).pb(12).text_size(15).font_semibold().text_color(p.text).child("Claude settings"))
+    .child(div().px(10).pt(6).pb(12).text_size(T.body).font_semibold().text_color(p.text).child("Claude settings"))
     .children(PAGES.map(([id, label, icon]) => nav(id, label, icon)))
     .child(div().flex_1())
     .child(h_flex().id("set-config").h(34).px(10).gap(10).rounded(8).items_center().cursor_pointer()
-      .text_size(13).text_color(p.dim).hover((st) => st.bg(p.hover).text_color(p.text))
+      .text_size(T.foot).text_color(p.dim).hover((st) => st.bg(p.hover).text_color(p.text))
       .on_click(() => { run("claude-sessions.open-config"); closeOverlay(props().overlay); })
-      .child(svg(ICON("terminal")).size(15).flex_none())
+      .child(svg(ICON("terminal")).size(isz(15)).flex_none())
       .child("More in /config"));
   let body;
   if (!s.data) body = note(p, s.error ?? "Loading…");
@@ -140,25 +141,25 @@ export function renderSettings(view, p, font, cx) {
   const title = PAGES.find((x) => x[0] === s.page)[1];
   const main = v_flex().flex_1().min_w(0).h_full()
     .child(h_flex().h(56).flex_none().px(24).items_center().justify_between().border_b(1).border_color(p.line)
-      .child(div().text_size(16).font_semibold().text_color(p.text).child(title))
+      .child(div().text_size(T.prose).font_semibold().text_color(p.text).child(title))
       .child(h_flex().gap(12).items_center()
-        .when(s.busy, (el) => el.child(svg(ICON("spinner")).size(15).text_color(p.dim).spin(900)))
+        .when(s.busy, (el) => el.child(svg(ICON("spinner")).size(isz(15)).text_color(p.dim).spin(900)))
         .child(h_flex().id("set-close").size(28).rounded(7).items_center().justify_center().cursor_pointer()
           .hover((st) => st.bg(p.hover)).on_click(() => closeOverlay(props().overlay))
-          .child(svg(ICON("x")).size(15).text_color(p.dim)))))
+          .child(svg(ICON("x")).size(isz(15)).text_color(p.dim)))))
     .child(v_flex().id("set-body").flex_1().min_h(0).px(24).py(16).gap(4).overflow_y_scrollbar().child(body));
   return h_flex().id("claude-settings").size_full().bg(p.popover).font_family(font).text_color(p.text)
     .child(side).child(main);
 }
 
-const note = (p, text) => div().text_size(12.5).text_color(p.faint).child(text);
-const heading = (p, text) => div().pt(16).pb(4).text_size(12).font_medium().text_color(p.faint).child(text);
+const note = (p, text) => div().text_size(T.foot).text_color(p.faint).child(text);
+const heading = (p, text) => div().pt(16).pb(4).text_size(T.cap).font_medium().text_color(p.faint).child(text);
 
 function row(p, id, label, desc, control) {
   return h_flex().id(id).min_h(56).py(10).gap(24).items_center().border_b(1).border_color(p.line)
     .child(v_flex().flex_1().min_w(0).gap(2)
-      .child(div().text_size(14).text_color(p.text).child(label))
-      .when(Boolean(desc), (el) => el.child(div().text_size(12.5).text_color(p.faint).child(desc))))
+      .child(div().text_size(T.body).text_color(p.text).child(label))
+      .when(Boolean(desc), (el) => el.child(div().text_size(T.foot).text_color(p.faint).child(desc))))
     .child(control);
 }
 
@@ -173,7 +174,7 @@ function toggle(p, id, on, fn) {
 function choice(p, id, options, value, fn) {
   return h_flex().flex_wrap().justify_end().gap(4).max_w(380).children(options.map(([label, v], i) => {
     const on = (value ?? null) === v;
-    return h_flex().id(`${id}-${i}`).h(28).px(10).rounded(7).items_center().cursor_pointer().text_size(12.5)
+    return h_flex().id(`${id}-${i}`).h(28).px(10).rounded(7).items_center().cursor_pointer().text_size(T.foot)
       .border(1).border_color(on ? p.text : p.line).text_color(on ? p.text : p.dim)
       .when(on, (el) => el.bg(p.selected)).hover((st) => st.text_color(p.text))
       .on_click((_e, cx) => { if (!on) fn(cx, v); })
@@ -182,11 +183,11 @@ function choice(p, id, options, value, fn) {
 }
 
 function field(p, st, width) {
-  return Input.new(st).w(width).h(32).px(10).rounded(8).border_1().border_color(p.line).bg(p.bg).text_size(13).text_color(p.text);
+  return Input.new(st).w(width).h(32).px(10).rounded(8).border_1().border_color(p.line).bg(p.bg).text_size(T.foot).text_color(p.text);
 }
 
 function button(p, id, label, fn, primary) {
-  return h_flex().id(id).h(32).px(14).flex_none().rounded(8).items_center().cursor_pointer().text_size(13).font_medium()
+  return h_flex().id(id).h(32).px(14).flex_none().rounded(8).items_center().cursor_pointer().text_size(T.foot).font_medium()
     .bg(primary ? p.text : p.hover).text_color(primary ? p.popover : p.text)
     .hover((st) => st.opacity(0.88)).on_click(fn).child(label);
 }
@@ -194,11 +195,11 @@ function button(p, id, label, fn, primary) {
 function removable(p, id, title, sub, fn) {
   return h_flex().id(id).min_h(44).py(6).gap(12).items_center().border_b(1).border_color(p.line)
     .child(v_flex().flex_1().min_w(0)
-      .child(div().truncate().text_size(13.5).text_color(p.text).child(title))
-      .when(Boolean(sub), (el) => el.child(div().truncate().text_size(12).text_color(p.faint).child(sub))))
+      .child(div().truncate().text_size(T.body).text_color(p.text).child(title))
+      .when(Boolean(sub), (el) => el.child(div().truncate().text_size(T.cap).text_color(p.faint).child(sub))))
     .child(h_flex().id(`${id}-x`).size(26).flex_none().rounded(6).items_center().justify_center().cursor_pointer()
       .hover((st) => st.bg(p.hover)).on_click(fn).tooltip("Remove")
-      .child(svg(ICON("x")).size(13).text_color(p.dim)));
+      .child(svg(ICON("x")).size(isz(13)).text_color(p.dim)));
 }
 
 function general(view, p) {
@@ -231,7 +232,7 @@ function general(view, p) {
     .child(row(p, "g-gitignore", "Respect .gitignore", "Ignored files stay out of the @ file picker.",
       toggle(p, "g-gitignore-t", v.respectGitignore !== false, (_e, cx) => set(view, cx, "respectGitignore", v.respectGitignore === false ? null : false))))
     .child(row(p, "g-days", "Keep conversations for", "Days before old transcripts on this Mac are deleted. Enter to save.",
-      h_flex().gap(8).items_center().child(field(p, s.days, 72)).child(div().text_size(13).text_color(p.dim).child("days"))))
+      h_flex().gap(8).items_center().child(field(p, s.days, 72)).child(div().text_size(T.foot).text_color(p.dim).child("days"))))
     .child(row(p, "g-lang", "Language", "The language Claude answers in. Enter to save.", field(p, s.language, 200)));
 }
 
