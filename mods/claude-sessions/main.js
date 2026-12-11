@@ -41,6 +41,8 @@ const TAB_NAME_MAX = 40; // the same cut as herdr-claude, so both find each othe
 const WIDTH = 320;
 const FONT = ".SystemUIFont";
 const ICON = (name) => `mods/workspace-chrome/${name}.svg`;
+const OWN = (name) => `mods/claude-sessions/${name}.svg`;
+const sleep = (cx, ms) => new Promise((r) => cx.timer.after(ms, () => r()));
 
 // Taken from the Claude desktop sidebar (dark); the light set follows the same steps.
 const PALETTE = {
@@ -114,12 +116,23 @@ function systemNotify(title, body) {
   exec("osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body]).catch(() => {});
 }
 
+// Claude starts through `herdr-claude launch`, which picks the account: the one in use, or the
+// one named. It then becomes claude itself, so Herdr sees claude in the tab.
+const launch = (account, ...args) => [HELPER(), "launch", ...(account ? ["--account", account] : []), ...args];
+
 // A new session gets its id up front (`claude --session-id`), so the sidebar knows which tab
 // holds it from the first message and can reopen it after a restart.
-function newSessionArgv() {
+function newSessionArgv(account) {
   const hex = () => Math.floor(Math.random() * 16).toString(16);
   const id = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => (c === "x" ? hex() : "89ab"[Math.floor(Math.random() * 4)]));
-  return ["claude", "--session-id", id];
+  return launch(account, "--session-id", id);
+}
+
+// The account a terminal's Claude runs, as its status line said, when that came from the
+// process running there now.
+function accountOf(term) {
+  const live = term && LIVE[term.address];
+  return live?.pid && live.pid === term.foreground?.pid ? live.account ?? "default" : null;
 }
 
 // Local spaces by folder.
@@ -187,8 +200,8 @@ async function showChat(term, id, title) {
 }
 
 const failed = (what) => (e) => notify({ title: what, body: String(e?.message ?? e), level: "error" });
-const newSession = (folder) => {
-  const argv = newSessionArgv();
+const newSession = (folder, account) => {
+  const argv = newSessionArgv(account);
   openChat(folder, argv, null, "New session").catch(failed("Couldn't open a new session"));
 };
 
@@ -227,6 +240,20 @@ function bar(p, pct) {
   return div().w_full().h(6).rounded(3).bg(p.track).child(div().h_full().rounded(3).bg(fillFor(p, pct)).w(`${Math.round(f * 100)}%`));
 }
 
+// Claude waits at an empty prompt, with no dialog over it.
+function promptReady(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8);
+  return lines.some((l) => l === "❯") && !/trust this folder|Select login method|Press Enter to continue/i.test(text);
+}
+
+// An account as the desktop app shows it: its name, else its email.
+const accountLabel = (a) => a?.displayName || a?.email || (a?.loggedIn ? "Signed in" : "New account");
+function avatar(p, a, size) {
+  const letter = (accountLabel(a).match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
+  return div().size(size).flex_none().rounded(size / 2).bg(a?.loggedIn ? p.hover : p.bg).border(1).border_color(p.line)
+    .flex().items_center().justify_center().text_size(size * 0.43).font_semibold().text_color(a?.loggedIn ? p.text : p.faint)
+    .child(letter);
+}
 const dots = (color) => h_flex().gap(2.5).items_center().children([0, 1, 2].map(() => div().size(3.5).rounded(2).bg(color)));
 
 export default class ClaudeSessions extends View {
@@ -255,6 +282,8 @@ export default class ClaudeSessions extends View {
     cx.timer.every(REFRESH_MS, (cx) => { if (appWindow()?.visible !== false) { this.refresh(cx); this.loadPlan(cx); } });
     this.plan = null; // plan limits from `herdr-claude usage`, kept by Claude Code's status line
     this.planOpen = false;
+    this.accounts = null; // { active, accounts: [{ name, loggedIn, email, displayName, plan }] }
+    this.accountsOpen = false;
     this.loadPlan(cx);
     cx.spawn(async () => {
       try { this.restore = JSON.parse(await fs.readFile(RESTORE_FILE(), "utf8")); } catch { this.restore = {}; }
@@ -268,6 +297,7 @@ export default class ClaudeSessions extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "refresh") this.refresh(cx);
+        if (c === "continue") { const m = shared("claude-sessions.continue"); if (m) this.continueOn(cx, m); }
         if (c === "restore-reload") {
           try { this.restore = JSON.parse(await fs.readFile(RESTORE_FILE(), "utf8")); } catch { this.restore = {}; }
           this.checkRestore();
@@ -298,8 +328,9 @@ export default class ClaudeSessions extends View {
       const entry = this.restore[term.address];
       const same = entry && entry.created === term.created_ms && entry.pid === term.pid;
       if (id) {
-        if (!same || entry.id !== id || entry.tab !== tab) {
-          this.restore[term.address] = { id, tab, created: term.created_ms, pid: term.pid };
+        const account = accountOf(term) ?? entry?.account ?? null;
+        if (!same || entry.id !== id || entry.tab !== tab || (entry.account ?? null) !== account) {
+          this.restore[term.address] = { id, tab, created: term.created_ms, pid: term.pid, ...(account ? { account } : {}) };
           changed = true;
         }
         continue;
@@ -315,7 +346,7 @@ export default class ClaudeSessions extends View {
       // Same tab, new terminal, back at a shell: the core lost it and Herdr gave a shell back.
       this.restore[term.address] = { ...entry, created: term.created_ms, pid: term.pid };
       changed = true;
-      hc(["send", term.address, `claude --resume ${entry.id}`]).catch(() => {});
+      hc(["send", term.address, `'${HELPER()}' launch${entry.account ? ` --account ${entry.account}` : ""} --resume ${entry.id}`]).catch(() => {});
       log(`reopened ${entry.id} in ${term.address}`);
       reopened.push(entry.id);
     }
@@ -415,6 +446,96 @@ export default class ClaudeSessions extends View {
         if (JSON.stringify(live) !== JSON.stringify(LIVE)) { LIVE = live; cx.notify(); }
       } catch {}
       this.planLoading = false;
+      this.loadAccounts(cx, false);
+    });
+  }
+
+  // ---- accounts ---------------------------------------------------------------------------
+  // Each account is its own Claude config folder with its own login, sharing the sessions.
+  // New sessions start on the one in use; an open tab keeps its own until it is continued on
+  // another, which reopens the same conversation there.
+
+  loadAccounts(cx, refresh) {
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(HELPER(), ["account", "list", ...(refresh ? ["--refresh"] : [])], { timeout: 60000 });
+        const list = JSON.parse(r.stdout);
+        if (JSON.stringify(list) !== JSON.stringify(this.accounts)) { this.accounts = list; cx.notify(); }
+      } catch {}
+    });
+  }
+
+  activeAccount() {
+    return this.accounts?.accounts.find((a) => a.active) ?? null;
+  }
+
+  useAccount(cx, a) {
+    this.accountsOpen = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await exec(HELPER(), ["account", "use", a.name], { timeout: 15000 });
+      if (r.code !== 0) { notify({ title: "Couldn't switch accounts", body: (r.stderr || r.stdout).trim(), level: "error" }); return; }
+      if (!a.loggedIn) {
+        this.signIn(cx, a.name);
+      } else {
+        notify({ title: `Using ${accountLabel(a)}`, body: "New sessions start on this account. To move an open session here, use Continue on this account in its ⋯ menu.", level: "info" });
+      }
+      this.loadAccounts(cx, false);
+      this.planLoading = false;
+      this.loadPlan(cx);
+    });
+  }
+
+  addAccount(cx) {
+    this.accountsOpen = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await exec(HELPER(), ["account", "add"], { timeout: 15000 });
+      let made = null;
+      try { made = JSON.parse(r.stdout); } catch {}
+      if (r.code !== 0 || !made?.name) { notify({ title: "Couldn't add an account", body: (r.stderr || r.stdout).trim(), level: "error" }); return; }
+      this.signIn(cx, made.name);
+      this.loadAccounts(cx, true);
+    });
+  }
+
+  // Signing in happens in Claude itself: a terminal tab in the folder in front (which the new
+  // account already trusts) starts Claude on that account, and once its prompt is ready this
+  // types /login, which asks how to sign in and opens the browser.
+  signIn(cx, account) {
+    cx.spawn(async (cx) => {
+      try {
+        const folder = spaces().find((s) => s.active && !s.machine && s.folder)?.folder ?? home();
+        const space = spaceByFolder().get(trim(folder));
+        const argv = launch(account);
+        const made = space
+          ? await doCmd("tab.new", { space: space.id, folder, argv, focus: true, name: "Sign in" })
+          : await doCmd("space.new", { name: folderLabel(folder), folder, argv, focus: true, tab: "Sign in" });
+        notify({ title: "Sign in to your other account", body: "Choose how to sign in in the new tab. Every account sees the same sessions.", level: "info" });
+        for (let i = 0; i < 150 && made?.terminal; i++) { // up to a minute, for a trust prompt to be answered
+          await sleep(cx, 400);
+          const screen = (await hc(["read", made.terminal])).stdout ?? "";
+          if (promptReady(screen)) { await hc(["keys", made.terminal, "/", "l", "o", "g", "i", "n", "enter"]); break; }
+        }
+      } catch (e) {
+        notify({ title: "Couldn't open the sign-in", body: String(e?.message ?? e), level: "error" });
+      }
+      this.loadAccounts(cx, true);
+    });
+  }
+
+  // Reopens an open session on another account: its tab closes, the same conversation opens
+  // in a new one with that account's login.
+  continueOn(cx, m) {
+    cx.spawn(async (cx) => {
+      try {
+        await doCmd("tab.close", { id: m.tab, confirmed: true });
+        for (let i = 0; i < 30 && terminals().some((t) => t.address === m.terminal && t.state === "live"); i++) await sleep(cx, 200);
+        await openChat(m.cwd, launch(m.to, "--resume", m.id), tabName(m.title), m.title);
+        notify({ title: `Continued on ${m.label}`, body: "If Claude asks which account to use, answer in the terminal (the >_ button).", level: "info" });
+      } catch (e) {
+        notify({ title: "Couldn't continue the session there", body: String(e?.message ?? e), level: "error" });
+      }
     });
   }
 
@@ -452,7 +573,7 @@ export default class ClaudeSessions extends View {
       showChat(term, row.id, row.title).catch(failed("Couldn't show the chat"));
       return;
     }
-    const argv = ["claude", "--resume", row.id];
+    const argv = launch(null, "--resume", row.id);
     if (row.live) {
       const space = spaceByFolder().get(trim(row.cwd));
       notify({
@@ -470,10 +591,15 @@ export default class ClaudeSessions extends View {
 
   menu(row, term) {
     const tab = term?.labels?.["herdr.tab"] ?? null;
-    const items = 3 + (tab ? 1 : 0);
+    const active = this.activeAccount();
+    const runs = accountOf(term);
+    const move = tab && active?.loggedIn && runs && runs !== active.name
+      ? { id: row.id, title: row.title, cwd: row.cwd, tab, terminal: term.address, to: active.name, label: accountLabel(active) }
+      : null;
+    const items = 3 + (tab ? 1 : 0) + (move ? 1 : 0);
     openOverlay({
-      mod: "claude-sessions", kind: "popup", at: "pointer", width: 196, height: items * 32 + 12,
-      props: { menu: { id: row.id, title: row.title, pinned: row.pinned, archived: row.archived, tab } },
+      mod: "claude-sessions", kind: "popup", at: "pointer", width: move ? 248 : 196, height: items * 32 + 12,
+      props: { menu: { id: row.id, title: row.title, pinned: row.pinned, archived: row.archived, tab, move } },
     });
   }
 
@@ -688,14 +814,67 @@ export default class ClaudeSessions extends View {
     return root
       .child(v_flex().px(EDGE).pt(4).pb(8).gap(6).flex_none().child(this.newRow(p, shownFolder)).child(this.searchBox(p)))
       .child(body)
-      .child(h_flex().relative().px(EDGE).py(8).gap(4).flex_none().border_t(1).border_color(p.line).child(
-        h_flex().id("cs-settings").h(34).px(INSET).gap(10).flex_1().rounded(8).items_center().cursor_pointer()
-          .text_size(13.5).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
-          .on_click(() => run("app.settings"))
-          .child(svg(ICON("settings")).size(15).flex_none())
-          .child("Settings"))
+      .child(h_flex().relative().px(EDGE).py(8).gap(4).flex_none().border_t(1).border_color(p.line)
+        .child(this.activeAccount()
+          ? this.accountButton(p)
+          : h_flex().id("cs-settings").h(34).px(INSET).gap(10).flex_1().rounded(8).items_center().cursor_pointer()
+            .text_size(13.5).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
+            .on_click(() => run("app.settings"))
+            .child(svg(ICON("settings")).size(15).flex_none())
+            .child("Settings"))
         .when(Boolean(this.plan?.rate_limits), (el) => el.child(this.planButton(p)))
-        .when(this.planOpen && Boolean(this.plan?.rate_limits), (el) => el.child(this.planCard(p))));
+        .when(this.planOpen && Boolean(this.plan?.rate_limits), (el) => el.child(this.planCard(p)))
+        .when(this.accountsOpen && Boolean(this.activeAccount()), (el) => el.child(this.accountsCard(p))));
+  }
+
+  accountButton(p) {
+    const a = this.activeAccount();
+    return h_flex().id("cs-account").h(44).px(8).gap(10).flex_1().min_w(0).rounded(8).items_center().cursor_pointer()
+      .hover((s) => s.bg(p.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        this.accountsOpen = !this.accountsOpen;
+        this.planOpen = false;
+        if (this.accountsOpen) this.loadAccounts(cx, true);
+        cx.notify();
+      })
+      .child(avatar(p, a, 28))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13.5).text_color(p.text).child(accountLabel(a)))
+        .child(div().truncate().text_size(12).text_color(p.faint).child(a.loggedIn ? a.plan ?? a.email ?? "Signed in" : "Not signed in")))
+      .child(svg(OWN("chevrons-up-down")).size(14).flex_none().text_color(p.faint));
+  }
+
+  // Every account, the one in use checked; adding one; Herdr's settings, which the button
+  // replaced.
+  accountsCard(p) {
+    const list = this.accounts?.accounts ?? [];
+    const row = (id, left, title, sub, right, fn) => h_flex().id(id).min_h(48).px(8).gap(10).rounded(8).items_center().cursor_pointer()
+      .hover((s) => s.bg(p.hover)).on_click(fn)
+      .child(left)
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13.5).text_color(p.text).child(title))
+        .when(Boolean(sub), (el) => el.child(div().truncate().text_size(12).text_color(p.faint).child(sub))))
+      .when(Boolean(right), (el) => el.child(right));
+    const sub = (a) => !a.loggedIn ? "Not signed in. Click to sign in."
+      : [a.displayName && a.email ? a.email : null, a.plan].filter(Boolean).join(" · ") || null;
+    return v_flex().id("cs-accounts").absolute().left(EDGE).right(EDGE).bottom(64).p(6).gap(2)
+      .rounded(14).bg(p.popover).border(1).border_color(p.line).shadow_lg()
+      .on_mouse_down_out((_e, cx) => { this.accountsOpen = false; cx.notify(); })
+      .child(div().px(8).pt(6).pb(4).text_size(12).text_color(p.faint).child("Accounts"))
+      .children(list.map((a) => row(`acct-${a.name}`, avatar(p, a, 28), accountLabel(a), sub(a),
+        a.active ? svg(ICON("check")).size(15).flex_none().text_color(p.text) : null,
+        (_e, cx) => (a.active && a.loggedIn ? (this.accountsOpen = false, cx.notify()) : this.useAccount(cx, a)))))
+      .child(row("acct-add", div().size(28).flex_none().rounded(14).border(1).border_color(p.line).flex().items_center().justify_center()
+        .child(svg(OWN("user-plus")).size(14).text_color(p.dim)), "Add another account", null, null, (_e, cx) => this.addAccount(cx)))
+      .child(div().mx(8).my(4).h(1).bg(p.line))
+      .child(h_flex().id("acct-settings").h(36).px(8).gap(10).rounded(8).items_center().cursor_pointer()
+        .text_size(13.5).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
+        .on_click((_e, cx) => { this.accountsOpen = false; cx.notify(); run("app.settings"); })
+        .child(div().w(28).flex().justify_center().child(svg(ICON("settings")).size(15)))
+        .child("Settings"))
+      .child(div().px(8).pt(4).pb(6).text_size(12).text_color(p.faint)
+        .child("New sessions start on the checked account. Every account sees the same sessions."));
   }
 
   // ---- plan usage -------------------------------------------------------------------------
@@ -709,7 +888,7 @@ export default class ClaudeSessions extends View {
       .text_size(13).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
       .tooltip("Plan usage")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { this.planOpen = !this.planOpen; if (this.planOpen) this.loadPlan(cx); cx.notify(); })
+      .on_click((_e, cx) => { this.planOpen = !this.planOpen; this.accountsOpen = false; if (this.planOpen) this.loadPlan(cx); cx.notify(); })
       .child(ring(p, pct, 14))
       .child(div().child(live ? `${pct}%` : "0%"));
   }
@@ -730,7 +909,7 @@ export default class ClaudeSessions extends View {
     const mins = Math.round((Date.now() / 1000 - (this.plan.received_at ?? 0)) / 60);
     rows.push(div().pt(2).text_size(12).text_color(p.faint)
       .child(mins < 1 ? "Updated just now" : `Updated ${ago(mins)} ago, when Claude last replied`));
-    return v_flex().id("cs-plan-card").absolute().left(EDGE).right(EDGE).bottom(52).p(16).gap(8)
+    return v_flex().id("cs-plan-card").absolute().left(EDGE).right(EDGE).bottom(this.activeAccount() ? 64 : 52).p(16).gap(8)
       .rounded(14).bg(p.popover).border(1).border_color(p.line).shadow_lg()
       .on_mouse_down_out((_e, cx) => { this.planOpen = false; cx.notify(); })
       .children(rows);
@@ -777,6 +956,11 @@ export default class ClaudeSessions extends View {
       })))
       .child(item("m-pin", m.pinned ? "pin-off" : "pin", m.pinned ? "Unpin" : "Pin", () => helper(["set", m.id, m.pinned ? "unpin" : "pin"])))
       .child(item("m-archive", "archive", m.archived ? "Unarchive" : "Archive", () => helper(["set", m.id, m.archived ? "unarchive" : "archive"])))
+      .when(Boolean(m.move), (el) => el.child(h_flex().id("m-move").h(32).px(10).gap(10).rounded(7).items_center().cursor_pointer()
+        .text_size(13.5).text_color(p.text).hover((s) => s.bg(p.hover))
+        .on_click(act(() => { setShared("claude-sessions.continue", m.move); run("claude-sessions.continue"); }))
+        .child(svg(OWN("arrow-right-left")).size(15).flex_none().text_color(p.dim))
+        .child(div().min_w(0).truncate().child(`Continue on ${m.move.label}`))))
       .when(Boolean(m.tab), (el) => el.child(item("m-close", "x", "Close tab", () => run("tab.close", { id: m.tab }))));
   }
 

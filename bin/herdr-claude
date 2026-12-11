@@ -24,6 +24,11 @@ This script only finds them and opens them in Herdr; it never copies or edits a 
   herdr-claude terminals             every Herdr terminal's session, as the status line saw it
   herdr-claude commands [folder]     slash commands and skills, for the chat view's suggestions
   herdr-claude paste-image           saves the clipboard's image to a file and prints its path
+  herdr-claude account list [--refresh]  the Claude accounts on this Mac, and which one new sessions use
+  herdr-claude account add | use <name> | remove <name>
+                                     an account is its own Claude config folder with its own login,
+                                     linked to the same sessions, settings and skills as ~/.claude
+  herdr-claude launch [--account N] [claude args]  runs claude with that account (default: the one in use)
 """
 import glob, json, os, re, shutil, subprocess, sys, time
 
@@ -244,7 +249,7 @@ def open_session(r, spaces, focus):
         return False
     space, _ = space_for(r["cwd"], spaces)
     made = do("tab.new", space=space["id"], name=name, folder=r["cwd"],
-              argv=["claude", "--resume", r["id"]], focus=focus)
+              argv=[os.path.realpath(__file__), "launch", "--resume", r["id"]], focus=focus)
     space.setdefault("tabs", []).append({"id": made.get("tab"), "name": name})
     print(f"  open  {r['title']}  [{space['name']}]")
     return True
@@ -662,13 +667,17 @@ def cmd_statusline(_args):
         path = os.path.join(TERM_DIR, f"{tid}.json")
         old = read_json(path) or {}
         pid = claude_pid()
-        if old.get("session_id") != sid or old.get("pid") != pid or d["received_at"] - (old.get("at") or 0) > 60:
-            write_json(path, {"session_id": sid, "at": d["received_at"], "cwd": d.get("cwd"), "pid": pid})
+        account = account_of_dir(os.environ.get("CLAUDE_CONFIG_DIR"))
+        if (old.get("session_id") != sid or old.get("pid") != pid or old.get("account") != account
+                or d["received_at"] - (old.get("at") or 0) > 60):
+            write_json(path, {"session_id": sid, "at": d["received_at"], "cwd": d.get("cwd"), "pid": pid,
+                              "account": account})
+    plan_file = plan_path(account_of_dir(os.environ.get("CLAUDE_CONFIG_DIR")))
     limits = d.get("rate_limits")
     if limits:  # the same for every session of the account: keep the newest
-        write_json(os.path.join(USAGE_DIR, "_plan.json"), {"rate_limits": limits, "received_at": d["received_at"]})
+        write_json(plan_file, {"rate_limits": limits, "received_at": d["received_at"]})
     else:  # not every update carries them: show the last ones kept
-        limits = (read_json(os.path.join(USAGE_DIR, "_plan.json")) or {}).get("rate_limits")
+        limits = (read_json(plan_file) or {}).get("rate_limits")
     ctx = d.get("context_window") or {}
     parts = [(d.get("model") or {}).get("display_name") or ""]
     if ctx.get("used_percentage") is not None:
@@ -701,7 +710,9 @@ def cmd_usage(args):
         d = read_json(os.path.join(USAGE_DIR, f"{args[0]}.json")) or {}
         if d:
             session = {k: d.get(k) for k in ("model", "effort", "cost", "context_window", "received_at")}
-    print(json.dumps({"session": session, "plan": read_json(os.path.join(USAGE_DIR, "_plan.json")), "terminal": terminal}))
+    account = (terminal or {}).get("account") or active_account()
+    print(json.dumps({"session": session, "plan": read_json(plan_path(account)), "terminal": terminal,
+                      "account": account}))
 
 
 def cmd_terminals(_args):
@@ -711,6 +722,199 @@ def cmd_terminals(_args):
         if d:
             out[os.path.basename(path)[:-5]] = d
     print(json.dumps(out))
+
+
+# ---- accounts ------------------------------------------------------------------------------
+# Claude Code keeps one login per config folder (CLAUDE_CONFIG_DIR, default ~/.claude), in the
+# Keychain. Each extra account is a folder in ~/.claude-accounts whose sessions, settings and
+# skills are links to ~/.claude, so every account sees every session. Its login, its
+# .claude.json (MCP servers, preferences) and its plugins stay its own. Logins are Claude Code's
+# business: this never reads or writes them.
+
+CLAUDE_DIR = os.path.join(HOME, ".claude")
+ACCOUNTS_DIR = os.path.join(HOME, ".claude-accounts")
+ACTIVE_FILE = os.path.join(CLAUDE_DIR, "herdr-account.json")
+ACCOUNTS_CACHE = os.path.join(USAGE_DIR, "_accounts.json")
+SESSION_DIRS = ["projects", "file-history"]  # always shared: the conversations and their checkpoints
+SHARED = ["todos", "tasks", "plans", "commands", "agents", "output-styles",  # shared once ~/.claude has them
+          "settings.json", "CLAUDE.md", "keybindings.json", "history.jsonl"]
+PRIVATE_SKILLS = {"synced", ".trash"}  # skills synced from claude.ai belong to that account
+# Copied into a new account's .claude.json, so it skips first-run setup and trusts the same folders.
+SEED_KEYS = ["hasCompletedOnboarding", "lastOnboardingVersion", "projects", "mcpServers", "theme",
+             "shiftEnterKeyBindingInstalled", "installMethod", "autoUpdates", "autoUpdatesProtectedForNative",
+             "hasSeenAutoModeEntryWarning", "hasSeenAutoDefaultNotice", "lastReleaseNotesSeen"]
+PLANS = {"pro": "Pro plan", "max": "Max plan", "team": "Team plan", "enterprise": "Enterprise plan", "free": "Free plan"}
+
+
+def valid_account(name):
+    return name == "default" or bool(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name or "")) and \
+        os.path.isdir(os.path.join(ACCOUNTS_DIR, name))
+
+
+def account_dir(name):
+    return CLAUDE_DIR if name == "default" else os.path.join(ACCOUNTS_DIR, name)
+
+
+def account_names():
+    try:
+        extra = sorted(n for n in os.listdir(ACCOUNTS_DIR) if valid_account(n))
+    except OSError:
+        extra = []
+    return ["default"] + extra
+
+
+def account_of_dir(d):
+    if not d or os.path.realpath(d) == os.path.realpath(CLAUDE_DIR):
+        return "default"
+    d = os.path.realpath(d)
+    if os.path.dirname(d) == os.path.realpath(ACCOUNTS_DIR):
+        return os.path.basename(d)
+    return None
+
+
+def active_account():
+    name = (read_json(ACTIVE_FILE) or {}).get("active") or "default"
+    return name if valid_account(name) else "default"
+
+
+def plan_path(account):
+    return os.path.join(USAGE_DIR, "_plan.json" if account in (None, "default") else f"_plan-{account}.json")
+
+
+def merge_into(src, dst):
+    """Moves what src has and dst lacks into dst, a level at a time. What both have stays in src."""
+    for e in os.listdir(src):
+        a, b = os.path.join(src, e), os.path.join(dst, e)
+        if not os.path.lexists(b):
+            shutil.move(a, b)
+        elif os.path.isdir(a) and not os.path.islink(a) and os.path.isdir(b):
+            merge_into(a, b)
+            if not os.listdir(a):
+                os.rmdir(a)
+
+
+def link(target, path):
+    if os.path.islink(path):
+        if os.readlink(path) == target:
+            return
+        os.remove(path)
+    elif os.path.isdir(path) and os.path.isdir(target):
+        merge_into(path, target)  # Claude Code made it before the link: keep what it wrote
+        if os.listdir(path):
+            return
+        os.rmdir(path)
+    elif os.path.lexists(path):
+        return  # a file of the account's own: leave it
+    os.symlink(target, path)
+
+
+def ensure_account(name):
+    """The account's folder, with its links to ~/.claude made or mended."""
+    d = account_dir(name)
+    if name == "default":
+        return d
+    os.makedirs(d, exist_ok=True)
+    for x in SESSION_DIRS:
+        os.makedirs(os.path.join(CLAUDE_DIR, x), exist_ok=True)
+        link(os.path.join(CLAUDE_DIR, x), os.path.join(d, x))
+    for x in SHARED:
+        if os.path.exists(os.path.join(CLAUDE_DIR, x)):
+            link(os.path.join(CLAUDE_DIR, x), os.path.join(d, x))
+    skills, own = os.path.join(CLAUDE_DIR, "skills"), os.path.join(d, "skills")
+    os.makedirs(own, exist_ok=True)
+    have = set(os.listdir(skills)) if os.path.isdir(skills) else set()
+    for e in have - PRIVATE_SKILLS:
+        link(os.path.join(skills, e), os.path.join(own, e))
+    for e in os.listdir(own):  # skills deleted from ~/.claude
+        path = os.path.join(own, e)
+        if os.path.islink(path) and os.readlink(path).startswith(skills + os.sep) and e not in have:
+            os.remove(path)
+    config = os.path.join(d, ".claude.json")
+    if not os.path.exists(config):
+        base = read_json(os.path.join(HOME, ".claude.json")) or {}
+        write_json(config, {k: base[k] for k in SEED_KEYS if k in base})
+    return d
+
+
+def claude_bin():
+    return shutil.which("claude") or os.path.join(HOME, ".local", "bin", "claude")
+
+
+def claude_env(name):
+    env = dict(os.environ)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if name != "default":
+        env["CLAUDE_CONFIG_DIR"] = account_dir(name)
+    return env
+
+
+def account_info(name):
+    """Who the account is signed in as, from `claude auth status` and its .claude.json."""
+    info = {"name": name, "loggedIn": False, "email": None, "org": None, "plan": None, "displayName": None}
+    try:
+        out = subprocess.run([claude_bin(), "auth", "status", "--json"], env=claude_env(name),
+                             capture_output=True, text=True, timeout=20).stdout
+        st = json.loads(out)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return info
+    cfg = os.path.join(account_dir(name) if name != "default" else HOME, ".claude.json")
+    acct = (read_json(cfg) or {}).get("oauthAccount") or {}
+    info.update(loggedIn=bool(st.get("loggedIn")), email=st.get("email"), org=st.get("orgName"),
+                plan=PLANS.get(st.get("subscriptionType") or "", st.get("orgName")),
+                displayName=acct.get("displayName") or acct.get("fullName"))
+    return info
+
+
+def cmd_account(args):
+    sub = args[0] if args else "list"
+    if sub == "list":
+        cache = read_json(ACCOUNTS_CACHE) or {}
+        names = account_names()
+        fresh = "--refresh" not in args and time.time() - (cache.get("at") or 0) < 600
+        known = {a["name"]: a for a in cache.get("accounts", [])}
+        accounts = [known[n] if fresh and n in known else account_info(n) for n in names]
+        os.makedirs(USAGE_DIR, exist_ok=True)
+        write_json(ACCOUNTS_CACHE, {"at": time.time() if not fresh else cache.get("at"), "accounts": accounts})
+        active = active_account()
+        for a in accounts:
+            a["active"] = a["name"] == active
+        print(json.dumps({"active": active, "accounts": accounts}))
+    elif sub == "use" and len(args) > 1:
+        if not valid_account(args[1]):
+            sys.exit(f"no account {args[1]}")
+        write_json(ACTIVE_FILE, {"active": args[1]})
+        print(json.dumps({"active": args[1]}))
+    elif sub == "add":
+        os.makedirs(ACCOUNTS_DIR, exist_ok=True)
+        n = 2
+        while os.path.lexists(os.path.join(ACCOUNTS_DIR, f"account-{n}")):
+            n += 1
+        name = f"account-{n}"
+        ensure_account(name)
+        write_json(ACTIVE_FILE, {"active": name})
+        print(json.dumps({"name": name, "dir": account_dir(name)}))
+    elif sub == "remove" and len(args) > 1 and args[1] != "default":
+        name = args[1]
+        if not valid_account(name):
+            sys.exit(f"no account {name}")
+        subprocess.run([claude_bin(), "auth", "logout"], env=claude_env(name), capture_output=True, timeout=30)
+        shutil.rmtree(account_dir(name))  # its links go, not what they point to
+        if (read_json(ACTIVE_FILE) or {}).get("active") == name:
+            write_json(ACTIVE_FILE, {"active": "default"})
+        print(json.dumps({"removed": name}))
+    else:
+        sys.exit("usage: herdr-claude account list [--refresh] | add | use <name> | remove <name>")
+
+
+def cmd_launch(args):
+    name = active_account()
+    if args[:1] == ["--account"]:
+        name, args = (args[1] if len(args) > 1 else ""), args[2:]
+        if not valid_account(name):
+            print(f"herdr-claude: no account {name!r}, using the one in use", file=sys.stderr)
+            name = active_account()
+    ensure_account(name)
+    os.execvpe(claude_bin(), ["claude", *args], claude_env(name))
 
 
 BUILTIN_COMMANDS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "builtin-commands.json")
@@ -769,7 +973,8 @@ def main():
     {"list": cmd_list, "open": cmd_open, "setup": cmd_setup, "index": cmd_index,
      "set": cmd_set, "rename": cmd_rename, "search": cmd_search, "chat": cmd_chat,
      "statusline": cmd_statusline, "usage": cmd_usage, "terminals": cmd_terminals,
-     "commands": cmd_commands, "paste-image": cmd_paste_image}.get(
+     "commands": cmd_commands, "paste-image": cmd_paste_image, "account": cmd_account,
+     "launch": cmd_launch}.get(
         cmd, lambda _: sys.exit(f"unknown command {cmd}\n{__doc__}"))(rest)
 
 

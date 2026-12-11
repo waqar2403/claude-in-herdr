@@ -11,6 +11,7 @@ The Claude Code desktop app experience in the terminal: a layout and two mods fo
 - **Composer**: slash command suggestions, file and image attachments, drag and drop, stop.
 - **Model menu**: model, effort and Ultracode, for the current session only.
 - **Usage**: context ring and plan limits.
+- **Accounts**: switch between Claude accounts (work and personal) from the sidebar. Every account sees the same sessions, and an open session can continue on another account.
 - **Stays in sync**: follows `/clear` and `/resume`, and reopens your tabs after a restart.
 
 ## Setup
@@ -23,6 +24,8 @@ cd claude-in-herdr && ./install.sh
 ```
 
 Optional: `herdr-claude setup` opens your recent sessions as tabs.
+
+Each extra account keeps its own login, plugins and MCP servers in `~/.claude-accounts`. Remove one with `herdr-claude account remove <name>`.
 
 The installer adds a status line to `~/.claude/settings.json` (skipped if you have one). Remove everything with `./install.sh --uninstall`.
 
