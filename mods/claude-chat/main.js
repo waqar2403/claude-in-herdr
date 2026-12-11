@@ -130,6 +130,46 @@ function promptVisible(text) {
   return false;
 }
 
+// Web links in a message you typed. Your text is shown as typed: Markdown characters are escaped,
+// each web address becomes a link, and line breaks and indents are kept.
+const URL_RE = /\bhttps?:\/\/[^\s<>"'`]+/g;
+// Punctuation that ends a sentence isn't part of the address, nor an unmatched closing bracket.
+function trimUrl(u) {
+  for (;;) {
+    const last = u[u.length - 1];
+    if (/[.,;:!?'"*_]/.test(last)) u = u.slice(0, -1);
+    else if (last === ")" && (u.match(/\(/g) ?? []).length < (u.match(/\)/g) ?? []).length) u = u.slice(0, -1);
+    else if (last === "]" && !u.includes("[")) u = u.slice(0, -1);
+    else return u;
+  }
+}
+const escapeMd = (s) => s.replace(/[\\`*_{}\[\]()#+\-.!|<>~&]/g, (c) => "\\" + c);
+function lineMd(line) {
+  let out = "", at = 0;
+  for (const m of line.matchAll(URL_RE)) {
+    const u = trimUrl(m[0]);
+    out += escapeMd(line.slice(at, m.index)) + `<${u}>`;
+    at = m.index + u.length;
+  }
+  out += escapeMd(line.slice(at));
+  return out
+    .replace(/^[ \t]+/, (w) => w.replace(/\t/g, "    ").replace(/ /g, "&nbsp;"))
+    .replace(/ {2,}/g, (w) => " " + "&nbsp;".repeat(w.length - 1));
+}
+// Lines next to each other are joined by a hard break; an empty line starts a new paragraph.
+function plainMd(lines) {
+  return lines.map((l, i) => {
+    if (!l.trim()) return "";
+    const next = lines[i + 1];
+    return lineMd(l) + (next != null && next.trim() ? "\\" : "");
+  }).join("\n");
+}
+
+// Opens a web link from a message in the browser. Other kinds of link are ignored.
+function openLink(cx, url) {
+  if (/^https?:\/\/[^/\s]/i.test(url)) cx.open_url(url);
+}
+
 // A message as Claude's rewind list shows it: one line, spaces collapsed.
 const oneLine = (text) => (text ?? "").replace(/\s+/g, " ").trim();
 
@@ -1032,7 +1072,7 @@ export default class ClaudeChat extends View {
         ? div().font_family(MONO).text_size(T.code).child(e.text)
         : e.text ? this.userText(p, key, e.text) : null;
     return h_flex().w_full().justify_end().pt(28).pb(6).child(
-      v_flex().max_w(750).px(21).py(14).gap(8).rounded(20).bg(p.bubble).text_size(T.prose).text_color(p.text)
+      v_flex().min_w(0).max_w(750).px(21).py(14).gap(8).rounded(20).bg(p.bubble).text_size(T.prose).text_color(p.text)
         .when(Boolean(pending), (el) => el.opacity(0.6))
         .when(Boolean(body), (el) => el.child(body))
         .when(files.length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).children(files.map((f, i) => this.fileChip(p, `${key}-f${i}`, f, p.field)))))
@@ -1063,7 +1103,8 @@ export default class ClaudeChat extends View {
       for (const l of lines) { if (shown.length >= 10 || n > 700) break; shown.push(l.length > 700 - n ? l.slice(0, Math.max(0, 700 - n)) + "\u2026" : l); n += l.length; }
     }
     return v_flex().gap(2)
-      .children(shown.map((l, i) => div().id(`${key}-l${i}`).child(l || " ")))
+      .child(TextView.markdown(`umd-${key}`, plainMd(shown)).raw_html(false).selectable(true)
+        .text_size(T.prose).text_color(p.text).on_link_click((url, cx) => openLink(cx, url)))
       .when(long, (el) => el.child(div().id(`${key}-more`).pt(6).text_size(T.foot).text_color(p.dim).cursor_pointer()
         .hover((s) => s.text_color(p.text))
         .on_click((_e, cx) => { if (open) this.expanded.delete(key); else this.expanded.add(key); cx.notify(); })
@@ -1121,7 +1162,7 @@ export default class ClaudeChat extends View {
     for (const item of t.items) {
       if (item.kind === "text") {
         out.push(v_flex().pt(14).child(TextView.markdown(`md-${item.key}`, item.text).selectable(true).raw_html(false)
-          .text_size(T.prose).text_color(p.text).w_full()));
+          .on_link_click((url, cx) => openLink(cx, url)).text_size(T.prose).text_color(p.text).w_full()));
       } else if (item.kind === "tools" && item.tools.some((t) => !quiet(t))) out.push(this.tools(p, item));
       else if (item.kind === "note") out.push(div().pt(16).text_size(T.foot).text_color(p.faint).child(item.text));
     }
