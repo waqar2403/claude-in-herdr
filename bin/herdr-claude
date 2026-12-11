@@ -657,7 +657,19 @@ def cmd_chat(args):
             if d.get("type") == "assistant":
                 model = (d.get("message") or {}).get("model") or model
             events.extend(chat_events(d))
-    print(json.dumps({"offset": pos, "model": model, "events": events, "reset": start == 0}, ensure_ascii=False))
+    print(json.dumps({"offset": pos, "model": model, "events": events, "reset": start == 0,
+                      "workflows": workflows_on(path)}, ensure_ascii=False))
+
+
+def workflows_on(transcript):
+    """Whether "Dynamic workflows" (which Ultracode needs) is on in /config for the account the
+    transcript belongs to, so an old "needs Dynamic workflows" result isn't shown again."""
+    config = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(transcript))))
+    for d in (config, CLAUDE_DIR):
+        v = (read_json(os.path.join(d, "settings.json")) or {}).get("enableWorkflows")
+        if v is not None:
+            return bool(v)
+    return False
 
 
 USAGE_DIR = os.path.join(HOME, ".claude", "herdr-usage")

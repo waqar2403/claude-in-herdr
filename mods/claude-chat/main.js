@@ -363,6 +363,7 @@ export default class ClaudeChat extends View {
         if (d.error) throw new Error(d.error === "no transcript" ? "The conversation starts with your first message." : d.error);
         if (d.reset) { this.events = []; this.ultracode = null; }
         for (const e of d.events) if (e.k === "ultracode") this.ultracode = e;
+        if (typeof d.workflows === "boolean" && d.workflows !== this.workflows) { this.workflows = d.workflows; cx.notify(); }
         if (d.events.length || d.reset) {
           const follow = !this.loaded || this.atEnd();
           this.addEvents(d.events);
@@ -448,7 +449,7 @@ export default class ClaudeChat extends View {
       for (let t = 0; t <= ms; t += 150) { s = await screen(); if (test(s)) return s; await sleep(cx, 150); }
       return null;
     };
-    if (!promptEmpty(await screen())) return "Clear what is typed in the terminal, or close its menu, and try again.";
+    if (!(await this.promptReady(cx))) return "Clear what is typed in the terminal, or close its menu, and try again.";
     const users = this.events.filter((x) => x.k === "user" && x.uuid);
     const at = users.findIndex((x) => x.uuid === e.uuid);
     if (at < 0) return "This message is no longer in the conversation.";
@@ -499,7 +500,7 @@ export default class ClaudeChat extends View {
     if (!(await until(promptVisible, 5000))) return "Claude didn't return to its prompt.";
     // Claude puts the message back in its prompt: clear it, the box here takes it instead.
     for (let i = 0; i < 40; i++) {
-      if (promptEmpty(await screen())) return null;
+      if (await this.promptReady(cx)) return null;
       await hc(["keys", term, "ctrl+u", "backspace"]);
     }
     return null;
@@ -817,7 +818,7 @@ export default class ClaudeChat extends View {
   }
 
   async switchModel(cx, name) {
-    if (!promptEmpty((await hc(["read", this.term()])).stdout ?? "")) {
+    if (!(await this.promptReady(cx))) {
       notify({ title: "Couldn't change the model", body: "Clear what is typed in the terminal, or close its menu, and try again.", level: "error" });
       return;
     }
@@ -857,7 +858,7 @@ export default class ClaudeChat extends View {
     const screen = (await hc(["read", this.term()])).stdout ?? "";
     if (!promptEmpty(screen) && /Select model/.test(screen)) return;
     // Ultracode and an effort level are one choice in the desktop app: picking a level ends it.
-    if (this.current().ultracode && promptEmpty(screen)) await this.ultracodeCommand(cx, false);
+    if (this.current().ultracode && (await this.promptReady(cx))) await this.ultracodeCommand(cx, false);
     this.override = { ...this.override, effort: level, at: Date.now() };
     cx.notify();
     {
@@ -872,6 +873,23 @@ export default class ClaudeChat extends View {
     }
   }
 
+  // Whether keys can be typed into Claude's prompt: nothing typed there and no menu open. An
+  // empty prompt can show grey text, a placeholder or a suggested next message, which reads the
+  // same as typed text on the screen. A space settles it: grey text goes away, typed text stays.
+  // Backspace then takes the space out again.
+  async promptReady(cx) {
+    const term = this.term();
+    const text = (await hc(["read", term])).stdout ?? "";
+    if (promptEmpty(text)) return true;
+    if (!promptVisible(text) || /Select model/.test(text)) return false;
+    await hc(["keys", term, "space"]);
+    await sleep(cx, 250);
+    const after = (await hc(["read", term])).stdout ?? "";
+    await hc(["keys", term, "backspace"]);
+    await sleep(cx, 100);
+    return promptEmpty(after);
+  }
+
   // Ultracode: Claude plans the work and runs subagents in parallel, for this session only
   // (`/effort ultracode on|off`). It needs the CLI's "Dynamic workflows" setting on.
   setUltracode(cx, on) {
@@ -880,7 +898,7 @@ export default class ClaudeChat extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (!promptEmpty((await hc(["read", this.term()])).stdout ?? "")) {
+        if (!(await this.promptReady(cx))) {
           notify({ title: "Couldn't change Ultracode", body: "Clear what is typed in the terminal, or close its menu, and try again.", level: "error" });
           return;
         }
@@ -1237,7 +1255,8 @@ export default class ClaudeChat extends View {
   // A switch under the effort levels; what blocked it last time, when something did.
   ultracodeRow(p, cur, idle) {
     const on = cur.ultracode;
-    const note = this.ultracode?.note;
+    // An old "needs Dynamic workflows" result stays in the transcript after the setting is turned on.
+    const note = /dynamic workflows/i.test(this.ultracode?.note ?? "") && this.workflows ? null : this.ultracode?.note;
     const knob = div().size(14).rounded(7).bg(on ? p.bg : p.text);
     return v_flex().id("cc-ultracode").mx(4).mt(4).px(6).py(7).gap(4).rounded(8)
       .when(idle, (el) => el.cursor_pointer().hover((s) => s.bg(p.bubble)).on_click((_e, cx) => this.setUltracode(cx, !on)))
