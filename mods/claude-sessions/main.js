@@ -588,10 +588,14 @@ export default class ClaudeSessions extends View {
     }
     const argv = launch(null, "--resume", row.id);
     if (row.live) {
+      // One warning per session: clicking again while it shows adds no more.
+      if (this.warned?.id === row.id && Date.now() - this.warned.at < 8000) return;
+      this.warned = { id: row.id, at: Date.now() };
       const space = spaceByFolder().get(trim(row.cwd));
+      const where = row.where === "desktop" ? "the Claude desktop app" : row.where === "terminal" ? "another terminal" : "the desktop app or another terminal";
       notify({
-        title: "Open in another window",
-        body: `"${row.title}" is running in the desktop app or another terminal, or was used in the last 10 minutes. Close it there first, or click here to open it anyway.`,
+        title: row.where === "desktop" ? "Open in the desktop app" : "Open in another window",
+        body: `"${row.title}" is open in ${where}. Two windows writing to one chat can mix up its history, so close it there first. Click here to open it anyway.`,
         level: "warning",
         action: space
           ? { name: "tab.new", args: { space: space.id, name: tabName(row.title), folder: row.cwd, argv, focus: true } }

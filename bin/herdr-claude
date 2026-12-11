@@ -109,6 +109,28 @@ def live_ids():
     return {line for line in out.splitlines() if "claude" in line}
 
 
+def running_sessions():
+    """Session id -> "desktop" or "terminal", for every claude process alive now. Each one keeps
+    <config dir>/sessions/<pid>.json, whichever account it runs on. None when no file exists."""
+    import glob
+    found, files = {}, glob.glob(os.path.join(HOME, ".claude", "sessions", "*.json")) \
+        + glob.glob(os.path.join(HOME, ".claude-accounts", "*", "sessions", "*.json"))
+    if not files:
+        return None
+    for f in files:
+        try:
+            d = json.load(open(f))
+            os.kill(int(d["pid"]), 0)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            continue
+        sid = d.get("sessionId")
+        if sid:
+            where = "desktop" if d.get("entrypoint") == "claude-desktop" else "terminal"
+            if found.get(sid) != "desktop":
+                found[sid] = where
+    return found
+
+
 PREFS = os.path.join(HOME, ".claude", "herdr-sessions.json")
 
 
@@ -182,13 +204,18 @@ def sessions():
         ))
     prefs = load_prefs()
     procs = live_ids()
+    running = running_sessions()
     recent = time.time() - 600
     for r in rows:
         msg = last_message_time(r["transcript"]) if r["transcript"] else 0
         r["last"] = max(r["last"], msg)  # a desktop session continued in the CLI moves up too
         # Running if a claude process was started with its id, or it had a message in the last
         # 10 minutes (a session started fresh in the desktop app has no id on its command line).
-        r["live"] = bool(r["id"]) and (any(r["id"] in p for p in procs) or msg > recent)
+        if running is not None:
+            r["where"] = running.get(r["id"])
+            r["live"] = bool(r["where"])
+        else:
+            r["live"] = bool(r["id"]) and (any(r["id"] in p for p in procs) or msg > recent)
         # A name given with /rename in the terminal shows up at the end of the transcript.
         if r["transcript"] and r["source"] == "desktop":
             r["title"] = tail_title(r["transcript"]) or r["title"]
@@ -257,7 +284,7 @@ def open_session(r, spaces, focus):
 
 def cmd_list(words):
     if "--json" in words:
-        keys = ("id", "title", "cwd", "last", "live", "archived", "pinned", "side", "source", "parent")
+        keys = ("id", "title", "cwd", "last", "live", "where", "archived", "pinned", "side", "source", "parent")
         print(json.dumps([dict({k: r[k] for k in keys}, resumable=bool(r["transcript"])) for r in sessions()]))
         return
     q = " ".join(words).lower()
