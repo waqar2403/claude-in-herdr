@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""herdr-claude: open Claude Code sessions (from the desktop app or the CLI) as Herdr tabs.
+
+Desktop sessions and CLI sessions share the same transcripts in ~/.claude/projects,
+so `claude --resume <id>` from the session's folder continues the same conversation.
+This script only finds them and opens them in Herdr; it never copies or edits a transcript.
+
+  herdr-claude list [words] [--json] sessions, newest first (filter by title words)
+  herdr-claude open <words | id> [--force]
+                                     open one session as a tab in its folder's space
+  herdr-claude setup [--days N] [--max N]
+                                     one space per project folder, sessions active in the
+                                     last N days (default 14) opened as tabs (max 6 per space)
+  herdr-claude index [file]          write a markdown index of every session
+  herdr-claude search <words> [--json] sessions whose conversation has all the words
+  herdr-claude search --update         refresh the search copy (first run reads every transcript)
+  herdr-claude set <id> pin|unpin|archive|unarchive
+  herdr-claude rename <id> <title>   (pins, archives and names apply in Herdr; the desktop app keeps its own)
+  herdr-claude chat <id> [--from N]  the conversation as JSON events, for the chat view (from byte N)
+  herdr-claude statusline            Claude Code's status line command: keeps each session's usage
+                                     (context, plan limits) in ~/.claude/herdr-usage for the chat view
+  herdr-claude usage [id] [--terminal T]  what was kept: one session's usage, the plan limits,
+                                     and which session Herdr terminal T runs now
+  herdr-claude terminals             every Herdr terminal's session, as the status line saw it
+  herdr-claude commands [folder]     slash commands and skills, for the chat view's suggestions
+  herdr-claude paste-image           saves the clipboard's image to a file and prints its path
+"""
+import glob, json, os, re, shutil, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+PROJECTS = os.path.join(HOME, ".claude", "projects")
+DESKTOP = os.path.join(HOME, "Library", "Application Support", "Claude", "claude-code-sessions")
+SCRATCH = os.path.join(HOME, "Library", "Application Support", "Claude", "scratch-workspaces")
+TAB_NAME_MAX = 40
+
+
+def herdr(*args):
+    exe = shutil.which("herdr-app") or os.path.join(HOME, ".local", "bin", "herdr-app")
+    out = subprocess.run([exe, *args], capture_output=True, text=True)
+    try:
+        data = json.loads(out.stdout or "{}")
+    except json.JSONDecodeError:
+        sys.exit(f"herdr-app {' '.join(args)} failed: {out.stdout or out.stderr}")
+    if out.returncode != 0 or (isinstance(data, dict) and data.get("error")):
+        sys.exit(f"herdr-app {' '.join(args)}: {data.get('error') if isinstance(data, dict) else out.stderr}")
+    return data
+
+
+def do(action, **kw):
+    return herdr("do", action, json.dumps(kw))
+
+
+def last_custom_title(path):
+    """The name /rename or the desktop app gave it, else the title Claude generated."""
+    custom = ai = None
+    with open(path, errors="ignore") as f:
+        for line in f:
+            if '"custom-title"' not in line and '"ai-title"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            custom = d.get("customTitle") or custom
+            ai = d.get("aiTitle") or ai
+    return custom or ai
+
+
+def first_cwd(path):
+    with open(path, errors="ignore") as f:
+        for line in f:
+            if '"cwd"' in line:
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except json.JSONDecodeError:
+                    continue
+                if cwd:
+                    return cwd
+    return None
+
+
+def last_message_time(path):
+    """Time of the last user or assistant message (bookkeeping lines also touch the file)."""
+    from datetime import datetime
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 262144))
+        tail = f.read().decode("utf-8", "ignore").splitlines()
+    for line in reversed(tail):
+        if '"timestamp"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if d.get("type") in ("user", "assistant") and d.get("timestamp"):
+            return datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+    return 0
+
+
+def live_ids():
+    """CLI session ids that a running claude process was started with (desktop or terminal)."""
+    out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout
+    return {line for line in out.splitlines() if "claude" in line}
+
+
+PREFS = os.path.join(HOME, ".claude", "herdr-sessions.json")
+
+
+def load_prefs():
+    """Pins, archives and names set from Herdr. They sit on top of the desktop app's own."""
+    try:
+        p = json.load(open(PREFS))
+    except (OSError, json.JSONDecodeError):
+        p = {}
+    for k in ("pinned", "unpinned", "archived", "unarchived"):
+        p.setdefault(k, [])
+    p.setdefault("titles", {})
+    return p
+
+
+def save_prefs(p):
+    tmp = PREFS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(p, f, indent=1)
+    os.replace(tmp, PREFS)
+
+
+def tail_title(path):
+    """The newest custom or generated title near the end of a transcript (cheap: no full read)."""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 262144))
+        tail = f.read().decode("utf-8", "ignore").splitlines()
+    custom = ai = None
+    for line in tail:
+        if '"custom-title"' in line or '"ai-title"' in line:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            custom = d.get("customTitle") or custom
+            ai = d.get("aiTitle") or ai
+    return custom or ai
+
+
+def sessions():
+    transcripts = {os.path.basename(p)[:-6]: p for p in glob.glob(os.path.join(PROJECTS, "*", "*.jsonl"))}
+    rows, seen, local_to_cli, parents = [], set(), {}, {}
+    for f in glob.glob(os.path.join(DESKTOP, "*", "*", "local_*.json")):
+        try:
+            d = json.load(open(f))
+        except (OSError, json.JSONDecodeError):
+            continue
+        cli = d.get("cliSessionId")
+        seen.add(cli)
+        local_to_cli[d.get("sessionId")] = cli
+        for k in ("priorCliSessionIds", "cliSessionIdsLeftSinceAnswer"):
+            if isinstance(d.get(k), list):
+                seen.update(d[k])
+        spawned = d.get("spawnedFrom") if isinstance(d.get("spawnedFrom"), dict) else {}
+        btw = bool(spawned.get("btw")) or d.get("title") == "Side chat"
+        if spawned.get("sessionId") and not btw:
+            parents[cli] = spawned["sessionId"]
+        rows.append(dict(
+            id=cli, title=d.get("title") or "(untitled)", cwd=d.get("cwd"),
+            last=(d.get("lastActivityAt") or 0) / 1000, archived=bool(d.get("isArchived")),
+            pinned=bool(d.get("isStarred")), side=btw, source="desktop", parent=None,
+            transcript=transcripts.get(cli),
+        ))
+    for sid, path in transcripts.items():
+        if sid in seen or os.path.getsize(path) < 8192:
+            continue
+        rows.append(dict(
+            id=sid, title=last_custom_title(path) or "(untitled)", cwd=first_cwd(path),
+            last=0, archived=False, pinned=False, side=False, source="cli", parent=None, transcript=path,
+        ))
+    prefs = load_prefs()
+    procs = live_ids()
+    recent = time.time() - 600
+    for r in rows:
+        msg = last_message_time(r["transcript"]) if r["transcript"] else 0
+        r["last"] = max(r["last"], msg)  # a desktop session continued in the CLI moves up too
+        # Running if a claude process was started with its id, or it had a message in the last
+        # 10 minutes (a session started fresh in the desktop app has no id on its command line).
+        r["live"] = bool(r["id"]) and (any(r["id"] in p for p in procs) or msg > recent)
+        # A name given with /rename in the terminal shows up at the end of the transcript.
+        if r["transcript"] and r["source"] == "desktop":
+            r["title"] = tail_title(r["transcript"]) or r["title"]
+        r["title"] = prefs["titles"].get(r["id"]) or r["title"]
+        r["pinned"] = (r["pinned"] and r["id"] not in prefs["unpinned"]) or r["id"] in prefs["pinned"]
+        r["archived"] = (r["archived"] and r["id"] not in prefs["unarchived"]) or r["id"] in prefs["archived"]
+        r["parent"] = local_to_cli.get(parents.get(r["id"]))
+    rows.sort(key=lambda r: -r["last"])
+    return rows
+
+
+def when(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "?"
+
+
+def tab_name(title):
+    return title if len(title) <= TAB_NAME_MAX else title[: TAB_NAME_MAX - 1].rstrip() + "…"
+
+
+def space_for(folder, spaces, create=True):
+    real = os.path.realpath(folder)
+    for s in spaces:
+        if not s.get("machine") and s.get("folder") and os.path.realpath(s["folder"]) == real:
+            return s, False
+    if not create:
+        return None, False
+    name = os.path.basename(real.rstrip("/"))
+    if real.startswith(os.path.realpath(SCRATCH)):
+        name = "scratch " + name[-6:]
+    made = do("space.new", name=name, folder=folder, tab="shell", focus=False)
+    s = dict(id=made["space"], name=name, folder=folder, tabs=[{"id": made["tab"], "name": "shell"}])
+    spaces.append(s)
+    return s, True
+
+
+FORCE = "--force" in sys.argv
+
+
+def open_session(r, spaces, focus):
+    if not r["transcript"]:
+        print(f"  skip  {r['title']}: its transcript is gone, nothing to resume")
+        return False
+    if not r["cwd"] or not os.path.isdir(r["cwd"]):
+        print(f"  skip  {r['title']}: folder {r['cwd']} no longer exists")
+        return False
+    name = tab_name(r["title"])
+    space, _ = space_for(r["cwd"], spaces, create=False)
+    for t in (space or {}).get("tabs", []):
+        if t.get("name") == name:
+            if focus:
+                do("space.select", id=space["id"])
+                do("tab.select", id=t["id"])
+            print(f"  open  {r['title']}  (already a tab in {space['name']})")
+            return True
+    if r["live"] and not FORCE:
+        print(f"  skip  {r['title']}: open in the desktop app or another terminal"
+              " (running, or a message in the last 10 min). Close it there first, or add --force")
+        return False
+    space, _ = space_for(r["cwd"], spaces)
+    made = do("tab.new", space=space["id"], name=name, folder=r["cwd"],
+              argv=["claude", "--resume", r["id"]], focus=focus)
+    space.setdefault("tabs", []).append({"id": made.get("tab"), "name": name})
+    print(f"  open  {r['title']}  [{space['name']}]")
+    return True
+
+
+def cmd_list(words):
+    if "--json" in words:
+        keys = ("id", "title", "cwd", "last", "live", "archived", "pinned", "side", "source", "parent")
+        print(json.dumps([dict({k: r[k] for k in keys}, resumable=bool(r["transcript"])) for r in sessions()]))
+        return
+    q = " ".join(words).lower()
+    for r in sessions():
+        if q and q not in r["title"].lower():
+            continue
+        flags = " ".join(f for f, on in (("LIVE", r["live"]), ("archived", r["archived"]),
+                                          ("no-transcript", not r["transcript"])) if on)
+        print(f"{when(r['last'])}  {r['id'] or '-':36}  {os.path.basename(r['cwd'] or '?'):18.18}  {r['title']}  {flags}")
+
+
+def cmd_open(words):
+    q = " ".join(w for w in words if w != "--force").strip()
+    if not q:
+        sys.exit("usage: herdr-claude open <title words | session id>")
+    rows = [r for r in sessions() if r["transcript"]]
+    hits = [r for r in rows if r["id"] == q] or [r for r in rows if r["title"].lower() == q.lower()] \
+        or [r for r in rows if q.lower() in r["title"].lower()]
+    if not hits:
+        sys.exit(f"no session matches '{q}'. Try: herdr-claude list")
+    if len(hits) > 1:
+        print(f"{len(hits)} sessions match '{q}'. Open one by id:")
+        for r in hits:
+            print(f"  herdr-claude open {r['id']}   # {when(r['last'])}  {r['title']}")
+        sys.exit(1)
+    open_session(hits[0], herdr("ls")["spaces"], focus=True)
+
+
+def cmd_setup(args):
+    days, cap = 14, 6
+    if "--days" in args:
+        days = int(args[args.index("--days") + 1])
+    if "--max" in args:
+        cap = int(args[args.index("--max") + 1])
+    rows = [r for r in sessions() if r["transcript"] and not r["archived"] and r["cwd"]]
+    spaces = herdr("ls")["spaces"]
+    cutoff = time.time() - days * 86400
+    folders = []
+    for r in rows:  # newest first, so spaces come out in order of recent use
+        if r["cwd"] not in folders and os.path.isdir(r["cwd"]) and not r["cwd"].startswith(SCRATCH):
+            folders.append(r["cwd"])
+    for folder in folders:
+        space, made = space_for(folder, spaces)
+        print(f"{'new ' if made else ''}space {space['name']}  ({folder})")
+        recent = [r for r in rows if r["cwd"] == folder and r["last"] >= cutoff and not r["side"]]
+        for r in recent[:cap]:
+            open_session(r, spaces, focus=False)
+        if len(recent) > cap:
+            print(f"  ...{len(recent) - cap} more recent ones: run `claude -r` in this space to pick them")
+    print("\nOlder sessions: in any space, `claude -r` lists that folder's sessions by title,"
+          " or `herdr-claude open <words>` opens one as its own tab.")
+
+
+def cmd_index(args):
+    here = os.path.dirname(os.path.realpath(__file__))
+    out = args[0] if args else os.path.join(here, "sessions.md")
+    rows = sessions()
+    by = {}
+    for r in rows:
+        by.setdefault(r["cwd"] or "?", []).append(r)
+    lines = [f"# Claude Code sessions ({when(time.time())})", "",
+             "Each one resumes in a terminal with the command shown, or `herdr-claude open <id>` in Herdr.",
+             "The CLI and the desktop app share these transcripts: do not run one session in both at once.", ""]
+    for folder, rs in sorted(by.items(), key=lambda kv: -kv[1][0]["last"]):
+        ok = [r for r in rs if r["transcript"]]
+        lines += [f"## {os.path.basename(folder)}", "", f"`{folder}`, {len(ok)} resumable", "",
+                  "| Last active | Title | Resume | Notes |", "|---|---|---|---|"]
+        for r in rs:
+            notes = ", ".join(n for n, on in (("running now", r["live"]), ("archived", r["archived"]),
+                                              ("side chat", r["side"]), ("CLI only", r["source"] == "cli"),
+                                              ("transcript gone", not r["transcript"])) if on)
+            cmd = f"`claude --resume {r['id']}`" if r["transcript"] else "-"
+            lines.append(f"| {when(r['last'])} | {r['title'].replace('|', '/')} | {cmd} | {notes} |")
+        lines.append("")
+    with open(out, "w") as f:
+        f.write("\n".join(lines))
+    print(f"wrote {out}: {sum(1 for r in rows if r['transcript'])} resumable, "
+          f"{sum(1 for r in rows if not r['transcript'])} with no transcript left")
+
+
+def said_text(d):
+    """What a person or Claude wrote in one transcript line: no tool output, thinking or app notes."""
+    if d.get("isMeta") or d.get("type") not in ("user", "assistant"):
+        return ""
+    content = (d.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return "" if content.lstrip().startswith("<") else content
+    out = []
+    for c in content or []:
+        if isinstance(c, dict) and c.get("type") == "text":
+            t = c.get("text") or ""
+            if not t.lstrip().startswith("<"):
+                out.append(t)
+    return "\n".join(out)
+
+
+SEARCH_DIR = os.path.join(HOME, ".claude", "herdr-search")
+
+
+def update_search_index(rows):
+    """Keep a text copy of what was said in each session, read only from where it left off
+    (transcripts only grow), so a search reads a few MB instead of every transcript."""
+    os.makedirs(SEARCH_DIR, exist_ok=True)
+    idx_path = os.path.join(SEARCH_DIR, "index.json")
+    try:
+        idx = json.load(open(idx_path))
+    except (OSError, json.JSONDecodeError):
+        idx = {}
+    for r in rows:
+        path, sid = r["transcript"], r["id"]
+        size = os.path.getsize(path)
+        entry = idx.get(sid)
+        txt = os.path.join(SEARCH_DIR, f"{sid}.txt")
+        if not entry or entry.get("path") != path or size < entry.get("offset", 0) or not os.path.exists(txt):
+            entry, mode = {"path": path, "offset": 0}, "w"
+        else:
+            mode = "a"
+        if size == entry["offset"] and mode == "a":
+            continue
+        with open(path, "rb") as f:
+            f.seek(entry["offset"])
+            chunk = f.read()
+        cut = chunk.rfind(b"\n") + 1  # whole lines only; a half-written last line waits
+        lines = chunk[:cut].decode("utf-8", "ignore").splitlines()
+        with open(txt, mode) as out:
+            for line in lines:
+                if '"type":"user"' not in line and '"type":"assistant"' not in line:
+                    continue
+                try:
+                    t = said_text(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+                if t:
+                    out.write(t.replace("\n", " ") + "\n")
+        entry["offset"] += cut
+        idx[sid] = entry
+    tmp = idx_path + ".tmp"
+    json.dump(idx, open(tmp, "w"))
+    os.replace(tmp, idx_path)
+
+
+def cmd_search(args):
+    """Sessions whose conversation (what you and Claude wrote) has all the words, newest first."""
+    as_json = "--json" in args
+    words = [w.lower() for w in args if w not in ("--json", "--update")]
+    rows = [r for r in sessions() if r["transcript"] and not r["side"]]
+    update_search_index(rows)
+    if not words:
+        if "--update" not in args:
+            sys.exit("usage: herdr-claude search <words> [--json]")
+        return
+    found = []
+    for r in rows:
+        try:
+            text = open(os.path.join(SEARCH_DIR, f"{r['id']}.txt"), errors="ignore").read().lower()
+        except OSError:
+            continue
+        if all(w in text for w in words):
+            found.append(r)
+    found.sort(key=lambda r: -r["last"])
+    if as_json:
+        print(json.dumps([r["id"] for r in found]))
+        return
+    for r in found:
+        print(f"{when(r['last'])}  {r['id']}  {os.path.basename(r['cwd'] or '?'):18.18}  {r['title']}")
+
+
+def cmd_set(args):
+    """Pin, unpin, archive or unarchive a session for Herdr (the desktop app keeps its own)."""
+    if len(args) != 2 or args[1] not in ("pin", "unpin", "archive", "unarchive"):
+        sys.exit("usage: herdr-claude set <id> pin|unpin|archive|unarchive")
+    sid, what = args
+    p = load_prefs()
+    on, off = {"pin": ("pinned", "unpinned"), "unpin": ("unpinned", "pinned"),
+               "archive": ("archived", "unarchived"), "unarchive": ("unarchived", "archived")}[what]
+    if sid not in p[on]:
+        p[on].append(sid)
+    p[off] = [x for x in p[off] if x != sid]
+    save_prefs(p)
+    print(f"{what}: {sid}")
+
+
+def cmd_rename(args):
+    """Rename a session. Herdr shows the new name at once; a line in the transcript, as /rename
+    writes, makes `claude -r` show it too."""
+    if len(args) < 2:
+        sys.exit("usage: herdr-claude rename <id> <new title>")
+    sid, title = args[0], " ".join(args[1:]).strip()
+    if not title:
+        sys.exit("the new title is empty")
+    p = load_prefs()
+    p["titles"][sid] = title
+    save_prefs(p)
+    path = next(iter(glob.glob(os.path.join(PROJECTS, "*", f"{sid}.jsonl"))), None)
+    if path:
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "custom-title", "customTitle": title, "sessionId": sid}, ensure_ascii=False) + "\n")
+    print(f"renamed {sid}: {title}")
+
+
+def short_path(p):
+    return os.path.basename(str(p).rstrip("/")) or str(p)
+
+
+def nlines(text):
+    text = text or ""
+    return 0 if not text else text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
+def tool_event(c):
+    """One tool call as the chat view shows it: a group, a short label and, for edits, line counts."""
+    name, i = c.get("name") or "", c.get("input") or {}
+    ev = {"k": "tool", "name": name, "group": "other", "label": name}
+    if name == "Bash":
+        ev.update(group="command", label=i.get("description") or (i.get("command") or "")[:80])
+    elif name == "Read":
+        ev.update(group="read", label=f"Read {short_path(i.get('file_path', ''))}")
+    elif name in ("Edit", "MultiEdit"):
+        edits = i.get("edits") if name == "MultiEdit" else [i]
+        ev.update(group="edit", label=f"Edited {short_path(i.get('file_path', ''))}", path=i.get("file_path"),
+                  add=sum(nlines(e.get("new_string")) for e in edits or []),
+                  rm=sum(nlines(e.get("old_string")) for e in edits or []))
+    elif name == "Write":
+        ev.update(group="edit", label=f"Wrote {short_path(i.get('file_path', ''))}", path=i.get("file_path"),
+                  add=nlines(i.get("content")), rm=0)
+    elif name == "NotebookEdit":
+        ev.update(group="edit", label=f"Edited {short_path(i.get('notebook_path', ''))}", path=i.get("notebook_path"),
+                  add=nlines(i.get("new_source")), rm=0)
+    elif name in ("Grep", "Glob"):
+        ev.update(group="search", label=f"Searched for {i.get('pattern', '')}"[:90])
+    elif name == "WebFetch":
+        ev.update(group="web", label=f"Read {i.get('url', '')}"[:90])
+    elif name == "WebSearch":
+        ev.update(group="web", label=f"Searched the web for {i.get('query', '')}"[:90])
+    elif name in ("Agent", "Task"):
+        ev.update(group="agent", label=i.get("description") or "Ran an agent")
+    elif name in ("TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet") or name.endswith("update_plan"):
+        ev.update(group="plan", label="Updated the plan")
+        task = None
+        if name == "TaskCreate":
+            task = {"op": "create", "subject": i.get("subject") or "", "active": i.get("activeForm")}
+        elif name == "TaskUpdate":
+            task = {"op": "update", "id": str(i.get("taskId")), "status": i.get("status"), "subject": i.get("subject")}
+        elif name == "TodoWrite":
+            task = {"op": "set", "items": [{"subject": t.get("content") or "", "status": t.get("status")}
+                                           for t in i.get("todos") or [] if isinstance(t, dict)]}
+        elif name.endswith("update_plan"):
+            if isinstance(i.get("items"), list):
+                task = {"op": "set", "intro": i.get("intro"), "items": [{"subject": t.get("content") or "", "status": t.get("status")}
+                                                                        for t in i["items"] if isinstance(t, dict)]}
+            elif i.get("advance"):
+                task = {"op": "advance"}
+            elif i.get("done") or i.get("start"):
+                task = {"op": "mark", "done": i.get("done") or [], "start": i.get("start")}
+        if task:
+            ev["task"] = task
+    elif name == "Skill":
+        ev.update(group="other", label=f"Used the {i.get('skill', '')} skill")
+    elif name == "AskUserQuestion":
+        qs = i.get("questions") or []
+        ev.update(group="ask", label=(qs[0].get("question") if qs and isinstance(qs[0], dict) else "Asked a question"))
+    elif name.startswith("mcp__"):
+        parts = name.split("__")
+        ev.update(group="other", label=f"Used {parts[-1].replace('_', ' ')}")
+    return ev
+
+
+# Commands the chat view sends for its own controls: not part of the conversation.
+QUIET_COMMANDS = {"/model", "/effort", "/clear"}
+
+
+def attached(text):
+    """Files the chat view attached: whole lines at the end of a message that name existing files."""
+    lines = text.rstrip().split("\n")
+    files = []
+    while lines and lines[-1].strip().startswith("/") and os.path.isfile(lines[-1].strip()):
+        files.insert(0, lines.pop().strip())
+    return "\n".join(lines).rstrip(), files
+
+
+def chat_events(d):
+    """The chat view's events for one transcript line."""
+    if d.get("isSidechain"):
+        return []
+    t, ts = d.get("type"), d.get("timestamp")
+    msg = d.get("message") or {}
+    content = msg.get("content")
+    out = []
+    if t == "user":
+        if d.get("isCompactSummary"):
+            return [{"k": "compact", "ts": ts}]
+        if d.get("isMeta") or d.get("toolUseResult") is not None:
+            return []
+        parts = [content] if isinstance(content, str) else [
+            c.get("text") or "" for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+        images = 0 if isinstance(content, str) else sum(
+            1 for c in content or [] if isinstance(c, dict) and c.get("type") == "image")
+        text = []
+        for part in parts:
+            p = part.strip()
+            if p.startswith("[Request interrupted by user"):
+                out.append({"k": "interrupt", "ts": ts})
+            elif p.startswith("<bash-input>"):
+                out.append({"k": "shell", "text": p[12:p.find("</bash-input>")], "ts": ts})
+            elif p.startswith("<command-name>"):
+                cmd = p[14:p.find("</command-name>")]
+                args = p[p.find("<command-args>") + 14:p.find("</command-args>")] if "<command-args>" in p else ""
+                if cmd not in QUIET_COMMANDS:
+                    out.append({"k": "command", "text": f"{cmd} {args}".strip(), "ts": ts})
+            elif p.startswith("<local-command-stdout>"):
+                said = p[22:p.find("</local-command-stdout>")].strip()
+                if "ltracode" in said:  # /effort ultracode on|off, and why it couldn't
+                    on = said.startswith("Ultracode on") or said.startswith("Ultracode is on")
+                    out.append({"k": "ultracode", "on": on, "note": None if on or said.startswith("Ultracode off") else said, "ts": ts})
+            elif p.startswith("[Image: source:") or p.startswith("<"):
+                continue
+            elif p:
+                text.append(part)
+        if text or images:
+            body, files = attached("\n\n".join(text))
+            out.append({"k": "user", "text": body, "images": images, "files": files, "ts": ts})
+        return out
+    if t == "assistant" and isinstance(content, list):
+        for c in content:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "text" and (c.get("text") or "").strip():
+                if (c.get("text") or "").strip() == "No response requested.":
+                    continue
+                out.append({"k": "text", "text": c["text"], "ts": ts})
+            elif c.get("type") == "tool_use":
+                ev = tool_event(c)
+                ev["ts"] = ts
+                out.append(ev)
+    return out
+
+
+def cmd_chat(args):
+    if not args:
+        sys.exit("usage: herdr-claude chat <id> [--from N]")
+    sid, start = args[0], 0
+    if "--from" in args:
+        start = int(args[args.index("--from") + 1])
+    path = next(iter(glob.glob(os.path.join(PROJECTS, "*", f"{sid}.jsonl"))), None)
+    if not path:
+        print(json.dumps({"error": "no transcript"}))
+        return
+    size = os.path.getsize(path)
+    if start > size:  # the file was replaced: read it again
+        start = 0
+    events, model, pos = [], None, start
+    with open(path, "rb") as f:
+        f.seek(start)
+        for line in f:
+            if not line.endswith(b"\n"):
+                break  # a line still being written: next time
+            pos += len(line)
+            if b'"type":"user"' not in line and b'"type":"assistant"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if d.get("type") == "assistant":
+                model = (d.get("message") or {}).get("model") or model
+            events.extend(chat_events(d))
+    print(json.dumps({"offset": pos, "model": model, "events": events, "reset": start == 0}, ensure_ascii=False))
+
+
+USAGE_DIR = os.path.join(HOME, ".claude", "herdr-usage")
+TERM_DIR = os.path.join(USAGE_DIR, "terminals")
+
+
+def write_json(path, data):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def claude_pid():
+    """The Claude Code process that runs this status line: the parent, or its parent past a shell."""
+    pid = os.getppid()
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=2).stdout.split(None, 1)
+        if len(out) == 2 and os.path.basename(out[1].strip()).lstrip("-") in ("sh", "bash", "zsh", "dash"):
+            return int(out[0])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return pid
+
+
+def cmd_statusline(_args):
+    """Claude Code runs this with the session's state as JSON on stdin and shows what it prints."""
+    try:
+        d = json.load(sys.stdin)
+    except (json.JSONDecodeError, ValueError):
+        return
+    os.makedirs(USAGE_DIR, exist_ok=True)
+    d["received_at"] = time.time()
+    sid = d.get("session_id")
+    if sid and "/" not in sid:
+        write_json(os.path.join(USAGE_DIR, f"{sid}.json"), d)
+    tid = os.environ.get("HC_TERMINAL_ID")  # set by Herdr in each of its terminals
+    if sid and tid and "/" not in tid:
+        os.makedirs(TERM_DIR, exist_ok=True)
+        path = os.path.join(TERM_DIR, f"{tid}.json")
+        old = read_json(path) or {}
+        pid = claude_pid()
+        if old.get("session_id") != sid or old.get("pid") != pid or d["received_at"] - (old.get("at") or 0) > 60:
+            write_json(path, {"session_id": sid, "at": d["received_at"], "cwd": d.get("cwd"), "pid": pid})
+    limits = d.get("rate_limits")
+    if limits:  # the same for every session of the account: keep the newest
+        write_json(os.path.join(USAGE_DIR, "_plan.json"), {"rate_limits": limits, "received_at": d["received_at"]})
+    else:  # not every update carries them: show the last ones kept
+        limits = (read_json(os.path.join(USAGE_DIR, "_plan.json")) or {}).get("rate_limits")
+    ctx = d.get("context_window") or {}
+    parts = [(d.get("model") or {}).get("display_name") or ""]
+    if ctx.get("used_percentage") is not None:
+        parts.append(f"{round(ctx['used_percentage'])}% context")
+    for key, label in (("five_hour", "5h"), ("seven_day", "week")):
+        pct = (limits or {}).get(key, {}).get("used_percentage") if isinstance(limits, dict) else None
+        if pct is not None:
+            parts.append(f"{label} {round(pct)}%")
+    print(" · ".join(p for p in parts if p))
+
+
+def read_json(path):
+    try:
+        return json.load(open(path))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def cmd_usage(args):
+    """{"session": what the status line last got for that session, or null, "plan": the plan limits,
+    "terminal": {"session_id", "at"} for --terminal T}"""
+    session, terminal = None, None
+    if "--terminal" in args:
+        i = args.index("--terminal")
+        tid = args[i + 1] if i + 1 < len(args) else ""
+        args = args[:i] + args[i + 2:]
+        if tid and "/" not in tid:
+            terminal = read_json(os.path.join(TERM_DIR, f"{tid}.json"))
+    if args and "/" not in args[0]:
+        d = read_json(os.path.join(USAGE_DIR, f"{args[0]}.json")) or {}
+        if d:
+            session = {k: d.get(k) for k in ("model", "effort", "cost", "context_window", "received_at")}
+    print(json.dumps({"session": session, "plan": read_json(os.path.join(USAGE_DIR, "_plan.json")), "terminal": terminal}))
+
+
+def cmd_terminals(_args):
+    out = {}
+    for path in glob.glob(os.path.join(TERM_DIR, "*.json")):
+        d = read_json(path)
+        if d:
+            out[os.path.basename(path)[:-5]] = d
+    print(json.dumps(out))
+
+
+BUILTIN_COMMANDS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "builtin-commands.json")
+
+
+def skill_description(path):
+    try:
+        head = open(path, errors="replace").read(6000)
+    except OSError:
+        return ""
+    m = re.search(r"^description:\s*(.+)$", head, re.M)
+    return m.group(1).strip().strip("\"'") if m else ""
+
+
+def cmd_commands(args):
+    """[{"name": "/compact", "desc": "...", "custom": bool}]: skills first, then Claude Code's own."""
+    custom = {}
+    bases = [os.path.join(HOME, ".claude")] + ([os.path.join(args[0], ".claude")] if args else [])
+    for base in bases:
+        for path in glob.glob(os.path.join(base, "skills", "*", "SKILL.md")):
+            custom["/" + os.path.basename(os.path.dirname(path))] = skill_description(path)
+        for path in glob.glob(os.path.join(base, "commands", "*.md")):
+            custom["/" + os.path.basename(path)[:-3]] = skill_description(path)
+    for path in glob.glob(os.path.join(HOME, ".claude", "skills", "synced", "*", "*", "SKILL.md")):
+        custom["/anthropic-skills:" + os.path.basename(os.path.dirname(path))] = skill_description(path)
+    rows = [{"name": k, "desc": v, "custom": True} for k, v in sorted(custom.items())]
+    rows += [{"name": k, "desc": v} for k, v in (read_json(BUILTIN_COMMANDS) or {}).items() if k not in custom]
+    print(json.dumps(rows, ensure_ascii=False))
+
+
+ATTACH_DIR = os.path.join(HOME, ".claude", "herdr-attachments")
+
+
+def cmd_paste_image(_args):
+    """Saves the clipboard's image as a PNG, for the chat view's paste."""
+    os.makedirs(ATTACH_DIR, exist_ok=True)
+    path = os.path.join(ATTACH_DIR, time.strftime("pasted-%Y%m%d-%H%M%S.png"))
+    script = [
+        "set png to the clipboard as \u00abclass PNGf\u00bb",
+        f'set fh to open for access POSIX file "{path}" with write permission',
+        "write png to fh",
+        "close access fh",
+    ]
+    r = subprocess.run(["osascript"] + sum((["-e", line] for line in script), []), capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
+        print(json.dumps({"error": "The clipboard has no image."}))
+    else:
+        print(json.dumps({"path": path}))
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    {"list": cmd_list, "open": cmd_open, "setup": cmd_setup, "index": cmd_index,
+     "set": cmd_set, "rename": cmd_rename, "search": cmd_search, "chat": cmd_chat,
+     "statusline": cmd_statusline, "usage": cmd_usage, "terminals": cmd_terminals,
+     "commands": cmd_commands, "paste-image": cmd_paste_image}.get(
+        cmd, lambda _: sys.exit(f"unknown command {cmd}\n{__doc__}"))(rest)
+
+
+if __name__ == "__main__":
+    main()
