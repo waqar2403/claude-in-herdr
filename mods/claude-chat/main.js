@@ -286,7 +286,7 @@ export default class ClaudeChat extends View {
     this.box.set_auto_grow(1, 10);
     this.box.on("submit", (e, cx) => { if (!e.shift) this.send(cx, true); });
     this.box.on("change", (_e, cx) => { this.changed(cx); cx.notify(); });
-    this.box.on("paste_other", (_e, cx) => this.pasteImage(cx));
+    this.box.on("paste_other", (_e, cx) => this.pasteImage(cx, null));
     if (checking()) { this.loaded = true; return; }
     this.ticks = 0;
     this.load(cx);
@@ -739,6 +739,11 @@ export default class ClaudeChat extends View {
   // closes a menu, or stops Claude, as it does in the desktop app.
   composerKey(e, cx) {
     const k = e.key;
+    if (k === "v" && e.modifiers?.platform && !e.modifiers.shift && !e.modifiers.alt) {
+      this.pastedAt = 0;
+      this.pasteImage(cx, this.box.value());
+      return;
+    }
     if (this.sugg.length) {
       if (k === "down") this.sugIdx = (this.sugIdx + 1) % this.sugg.length;
       else if (k === "up") this.sugIdx = (this.sugIdx + this.sugg.length - 1) % this.sugg.length;
@@ -767,13 +772,33 @@ export default class ClaudeChat extends View {
     cx.notify();
   }
 
-  // A paste with no text in it: an image on the clipboard, saved to a file to attach.
-  pasteImage(cx) {
+  // A paste: files copied to the clipboard (Finder, a screenshot's preview) or its image
+  // (Control-Shift-Command-4) are attached. Copied files also paste their names as text: that
+  // text is taken back out. `before` is the box's text just before Command-V.
+  pasteImage(cx, before) {
+    if (Date.now() - (this.pastedAt ?? 0) < 1500) return; // Command-V already handled this one
+    this.pastedAt = Date.now();
     cx.spawn(async (cx) => {
       try {
         const r = await exec(HELPER(), ["paste-image"], { timeout: 10000 });
         const d = JSON.parse(r.stdout || "{}");
-        if (d.path) this.addFiles([d.path], cx);
+        if (!d.paths?.length) return;
+        if (d.files && before != null && this.box.value() !== before) this.box.set_value(before);
+        this.addFiles(d.paths, cx);
+      } catch {}
+    });
+  }
+
+  // Dropped files. A screenshot's preview is a temporary file that macOS deletes right after
+  // the drag, so files in temporary folders are copied first.
+  dropFiles(paths, cx) {
+    if (!paths.length) return;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(HELPER(), ["keep", ...paths], { timeout: 10000 });
+        const kept = JSON.parse(r.stdout || "{}").paths ?? [];
+        if (kept.length) this.addFiles(kept, cx);
+        if (kept.length < paths.length) notify({ title: "Couldn't attach a file", body: "It was gone before it could be copied. Drop it again, or paste it.", level: "error" });
       } catch {}
     });
   }
@@ -1160,7 +1185,6 @@ export default class ClaudeChat extends View {
         // One row, as in the desktop app: + on the left, the text, then the buttons. 56 px tall,
         // 17.5 px corners (its 14 px at 125%).
         .child(v_flex().id("cc-field").px(10).py(10).gap(8).rounded(17.5).bg(p.field).border(1).border_color(p.fieldLine)
-          .on_drop((e, cx) => this.addFiles(e.paths ?? [], cx))
           .when(this.files.length > 0, (el) => el.child(h_flex().px(4).flex_wrap().gap(6).children(this.files.map((f, i) =>
             this.fileChip(p, `cf-${i}`, f, p.bubble, (_e, cx) => { this.files.splice(i, 1); cx.notify(); })))))
           .child(h_flex().items_end().gap(6)
@@ -1318,7 +1342,8 @@ export default class ClaudeChat extends View {
 
   render(cx) {
     const p = pal();
-    const root = v_flex().size_full().min_h(0).bg(p.bg).font_family(uiFont()).text_color(p.text);
+    const root = v_flex().size_full().min_h(0).bg(p.bg).font_family(uiFont()).text_color(p.text)
+      .on_drop((e, cx) => this.dropFiles(e.paths ?? [], cx)); // anywhere in the chat, as in the desktop app
     if (!this.sid()) {
       return root.items_center().justify_center().child(div().text_size(T.body).text_color(p.dim).child("No session to show."));
     }

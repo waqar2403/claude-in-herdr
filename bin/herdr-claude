@@ -1261,21 +1261,68 @@ def cmd_commands(args):
 ATTACH_DIR = os.path.join(HOME, ".claude", "herdr-attachments")
 
 
-def cmd_paste_image(_args):
-    """Saves the clipboard's image as a PNG, for the chat view's paste."""
+# Reads a pasteboard: the files copied there (Finder, a screenshot's preview), else its image
+# (Control-Shift-Command-4 and copied pictures put PNG or TIFF data there), saved as a PNG.
+PASTEBOARD_JS = r"""
+ObjC.import('AppKit');
+function run(argv) {
+  const pb = argv[1] ? $.NSPasteboard.pasteboardWithName(argv[1]) : $.NSPasteboard.generalPasteboard;
+  const out = { files: [], image: null };
+  const opts = $.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
+  const urls = pb.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), opts);
+  if (!urls.isNil()) for (let i = 0; i < urls.count; i++) out.files.push(ObjC.unwrap(urls.objectAtIndex(i).path));
+  if (!out.files.length) {
+    let data = pb.dataForType('public.png');
+    if (data.isNil()) {
+      const tiff = pb.dataForType('public.tiff');
+      if (!tiff.isNil()) data = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+    }
+    if (!data.isNil() && data.writeToFileAtomically(argv[0], true)) out.image = argv[0];
+  }
+  return JSON.stringify(out);
+}
+"""
+
+TEMP_ROOTS = ("/var/folders/", "/private/var/folders/", "/tmp/", "/private/tmp/")
+
+
+def keep_files(paths):
+    """Copies files that live in a temporary folder (a screenshot's preview is deleted right after
+    it is dragged) into the attachments folder, so they still exist when the message is sent."""
     os.makedirs(ATTACH_DIR, exist_ok=True)
-    path = os.path.join(ATTACH_DIR, time.strftime("pasted-%Y%m%d-%H%M%S.png"))
-    script = [
-        "set png to the clipboard as \u00abclass PNGf\u00bb",
-        f'set fh to open for access POSIX file "{path}" with write permission',
-        "write png to fh",
-        "close access fh",
-    ]
-    r = subprocess.run(["osascript"] + sum((["-e", line] for line in script), []), capture_output=True, text=True)
-    if r.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
-        print(json.dumps({"error": "The clipboard has no image."}))
+    out = []
+    for p in paths:
+        if not os.path.isfile(p):
+            continue
+        if p.startswith(TEMP_ROOTS) and not p.startswith(ATTACH_DIR):
+            dest = os.path.join(ATTACH_DIR, f"{int(time.time() * 1000)}-{os.path.basename(p)}")
+            shutil.copy2(p, dest)
+            p = dest
+        out.append(p)
+    return out
+
+
+def cmd_paste_image(args):
+    """Attaches what the clipboard holds: its files, or its image saved as a PNG.
+    `--board NAME` reads a named pasteboard instead (for tests)."""
+    board = args[args.index("--board") + 1] if "--board" in args else ""
+    os.makedirs(ATTACH_DIR, exist_ok=True)
+    path = os.path.join(ATTACH_DIR, time.strftime("pasted-%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}.png")
+    r = subprocess.run(["osascript", "-l", "JavaScript", "-e", PASTEBOARD_JS, path, board], capture_output=True, text=True)
+    try:
+        d = json.loads(r.stdout.strip() or "{}")
+    except json.JSONDecodeError:
+        d = {}
+    paths = keep_files(d.get("files") or []) or ([d["image"]] if d.get("image") and os.path.getsize(d["image"]) else [])
+    if not paths:
+        print(json.dumps({"error": "The clipboard has no image or file.", "detail": r.stderr.strip()[-300:]}))
     else:
-        print(json.dumps({"path": path}))
+        print(json.dumps({"paths": paths, "files": bool(d.get("files")), "path": paths[0]}))
+
+
+def cmd_keep(args):
+    """Prints, as JSON, the given files with any in a temporary folder copied to stay."""
+    print(json.dumps({"paths": keep_files(args)}))
 
 
 def main():
@@ -1286,7 +1333,7 @@ def main():
     {"list": cmd_list, "open": cmd_open, "setup": cmd_setup, "index": cmd_index,
      "set": cmd_set, "rename": cmd_rename, "search": cmd_search, "chat": cmd_chat,
      "statusline": cmd_statusline, "usage": cmd_usage, "terminals": cmd_terminals,
-     "commands": cmd_commands, "paste-image": cmd_paste_image, "account": cmd_account,
+     "commands": cmd_commands, "paste-image": cmd_paste_image, "keep": cmd_keep, "account": cmd_account,
      "launch": cmd_launch, "config": cmd_config, "look": cmd_look}.get(
         cmd, lambda _: sys.exit(f"unknown command {cmd}\n{__doc__}"))(rest)
 
