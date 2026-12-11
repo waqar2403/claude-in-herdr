@@ -485,7 +485,7 @@ export default class ClaudeSessions extends View {
       if (!a.loggedIn) {
         this.signIn(cx, a.name);
       } else {
-        notify({ title: `Using ${accountLabel(a)}`, body: "New sessions start on this account. To move an open session here, use Continue on this account in its ⋯ menu.", level: "info" });
+        notify({ title: `Using ${accountLabel(a)}`, body: "New sessions start on this account. An open session keeps its own: its chat has a button to continue it on this one.", level: "info" });
       }
       this.loadAccounts(cx, false);
       this.planLoading = false;
@@ -546,7 +546,7 @@ export default class ClaudeSessions extends View {
         await doCmd("tab.close", { id: m.tab, confirmed: true });
         for (let i = 0; i < 30 && terminals().some((t) => t.address === m.terminal && t.state === "live"); i++) await sleep(cx, 200);
         await openChat(m.cwd, launch(m.to, "--resume", m.id), tabName(m.title), m.title);
-        notify({ title: `Continued on ${m.label}`, body: "If Claude asks which account to use, answer in the terminal (the >_ button).", level: "info" });
+        notify({ title: `Continued on ${m.label}`, body: "If Claude asks whether to copy the session to this account, answer in the chat.", level: "info" });
       } catch (e) {
         notify({ title: "Couldn't continue the session there", body: String(e?.message ?? e), level: "error" });
       }
@@ -897,7 +897,7 @@ export default class ClaudeSessions extends View {
         .child(div().w(28).flex().justify_center().child(svg(ICON("monitor")).size(isz(15))))
         .child("Herdr settings"))
       .child(div().px(8).pt(4).pb(6).text_size(T.cap).text_color(p.faint)
-        .child("New sessions start on the checked account. Every account sees the same sessions."));
+        .child("New sessions start on the checked account. A session already open keeps its account: its chat shows a button to continue it on the checked one."));
   }
 
   // ---- plan usage -------------------------------------------------------------------------

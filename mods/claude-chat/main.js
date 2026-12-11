@@ -246,17 +246,24 @@ function readPrompt(text) {
   const lines = text.split("\n").map((l) => l.replace(/[│╭╮╰╯┌┐└┘]/g, " ").replace(/\s+$/, ""));
   const lo = Math.max(0, lines.length - 45);
   const col = (l) => l.search(/\S/);
+  const rule = (l) => /^\s*[─━▔]{3,}/.test(l ?? "");
+  const near = (i, d) => { for (let j = i + d; j >= 0 && j < lines.length; j += d) if (lines[j].trim()) return lines[j]; return ""; };
   let cur = -1;
-  for (let i = lines.length - 1; i >= lo; i--) if (/^\s*❯\s+\S/.test(lines[i])) { cur = i; break; }
   let block = [];
   let c = -1;
-  if (cur >= 0) {
-    const at = lines[cur].indexOf("❯") + 1;
-    c = at + lines[cur].slice(at).search(/\S/);
-    block = [cur];
-    for (let i = cur - 1; i >= lo; i--) { const k = col(lines[i]); if (k < 0) break; if (k === c) block.unshift(i); else if (k < c) break; }
-    for (let i = cur + 1; i < lines.length; i++) { const k = col(lines[i]); if (k < 0) break; if (k === c) block.push(i); else if (k < c) break; }
-  } else {
+  // The ❯ of a menu. Claude also shows ❯ before each message you sent (with its result under ⎿)
+  // and in its reply box: those aren't menus, and a menu has at least two choices.
+  for (let i = lines.length - 1; i >= lo && cur < 0; i--) {
+    if (!/^\s*❯\s+\S/.test(lines[i]) || (rule(near(i, -1)) && rule(near(i, 1)))) continue;
+    const at = lines[i].indexOf("❯") + 1;
+    const k0 = at + lines[i].slice(at).search(/\S/);
+    const b = [i];
+    for (let j = i - 1; j >= lo; j--) { const k = col(lines[j]); if (k < 0) break; if (k === k0) b.unshift(j); else if (k < k0) break; }
+    for (let j = i + 1; j < lines.length; j++) { const k = col(lines[j]); if (k < 0) break; if (k === k0) b.push(j); else if (k < k0) break; }
+    if (b.length < 2 || b.some((j) => /^\s*⎿/.test(lines[j]))) continue;
+    cur = i; block = b; c = k0;
+  }
+  if (cur < 0) {
     // Numbered choices without a cursor.
     for (let i = lines.length - 1; i >= lo; i--) if (/^\s*\d+[.)]\s+\S/.test(lines[i])) block.unshift(i); else if (block.length && lines[i].trim()) break;
     if (block.length) c = col(lines[block[0]]);
@@ -273,7 +280,7 @@ function readPrompt(text) {
   for (let i = block[0] - 1; i >= lo && para.length < 9; i--) {
     const l = lines[i];
     if (!l.trim()) { if (para.length && lines[i + 1]?.trim() && ++gaps >= 3) break; continue; }
-    if (/^[\s─━═-]+$/.test(l)) break;
+    if (/^[\s─━═▔-]+$/.test(l)) break;
     para.unshift(l.trim());
   }
   const asks = para.length && /\?$/.test(para[para.length - 1]);
@@ -284,6 +291,15 @@ function readPrompt(text) {
     options,
   };
 }
+
+// One of Claude's own questions is on screen (folder trust, which account): they end with this.
+function menuOnScreen(text) {
+  const tail = text.split("\n").filter((l) => l.trim()).slice(-8).join("\n");
+  return /enter to (confirm|select|continue)|esc to (cancel|exit)/i.test(tail);
+}
+
+// A reply that says the account is out of usage.
+const LIMIT_RE = /^You've (hit|reached) your .*limit/i;
 
 // The keys that pick option `n` of a menu read by readPrompt.
 function pickKeys(pr, n) {
@@ -684,7 +700,7 @@ export default class ClaudeChat extends View {
         const text = r.stdout ?? "";
         const tail = text.split("\n").slice(-6).join("\n").toLowerCase();
         const mode = (MODES.find(([k]) => tail.includes(`${k} on`)) ?? [null, "Ask"])[1];
-        const prompt = this.status() === "blocked" ? readPrompt(text) : null;
+        const prompt = this.moving ? this.prompt : this.status() === "blocked" ? readPrompt(text) : null;
         const activity = this.status() === "working" ? readActivity(text) : null;
         if (mode !== this.mode || JSON.stringify(prompt) !== JSON.stringify(this.prompt) || JSON.stringify(activity) !== JSON.stringify(this.activity)) {
           if (prompt && !this.prompt && this.atEnd()) this.follow(cx);
@@ -1216,12 +1232,104 @@ export default class ClaudeChat extends View {
       .child(h_flex().pt(2).child(this.textButton(p, "ask-term", "Show terminal", () => this.toggleTerminal())));
   }
 
+  // Which account this session runs on, when it matters: it isn't the one new sessions start on,
+  // or it is out of usage and another account could carry on. One button continues it there.
+  accountNotice(p) {
+    const u = this.usage;
+    const accounts = u?.accounts ?? [];
+    const mine = u?.session_account;
+    if (accounts.length < 2 || !mine || !this.term()) return null;
+    const label = (n) => accounts.find((a) => a.name === n)?.label ?? n;
+    const bar = v_flex().id("cc-acct").px(14).py(10).gap(8).rounded(12).bg(p.bubble).text_size(T.foot);
+    if (this.moving) return bar.child(div().text_color(p.dim).child(`Continuing on ${label(this.moving)}\u2026`));
+    const r = u.plan?.rate_limits;
+    const full = [r?.five_hour, r?.seven_day].some((w) => (w?.used_percentage ?? 0) >= 99.5);
+    const last = [...this.events].reverse().find((e) => e.k === "text" || e.k === "tool");
+    const limited = full && last?.k === "text" && LIMIT_RE.test((last.text ?? "").trim());
+    const other = u.active !== mine ? u.active : limited ? accounts.find((a) => a.name !== mine)?.name : null;
+    if (!other) return null;
+    const key = `${this.sid()}:${mine}:${other}`;
+    if (this.noticeHidden === key) return null;
+    return bar
+      .child(div().text_color(p.dim).child(limited
+        ? `${label(mine)} is out of usage for now.`
+        : `This session runs on ${label(mine)}. New sessions start on ${label(u.active)}.`))
+      .child(h_flex().gap(6).items_center().flex_wrap()
+        .child(div().id("cc-acct-go").px(12).py(5).rounded(8).bg(p.send).text_color(p.sendText).cursor_pointer()
+          .hover((s) => s.opacity(0.85)).on_click((_e, cx) => this.moveTo(cx, other)).child(`Continue on ${label(other)}`))
+        .child(this.textButton(p, "cc-acct-x", "Hide", (_e, cx) => { this.noticeHidden = key; cx.notify(); })));
+  }
+
+  // "Continue on": closes Claude in this tab and starts it again on account `name`, resuming this
+  // session. Claude Code keeps a session with the account that started it, so on another account
+  // it asks first and continues in a copy. Its questions show here as cards, for you to answer.
+  moveTo(cx, name) {
+    if (this.moving || !this.term()) return;
+    if (this.status() === "working") {
+      notify({ title: "Claude is working", body: "Wait for it to finish, or stop it, then try again.", level: "error" });
+      return;
+    }
+    this.moving = name;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let err = null;
+      try { err = await this.runMove(cx, name); } catch (e) { err = String(e?.message ?? e); }
+      if (err) notify({ title: "Couldn't continue on the other account", body: err, level: "error" });
+      this.moving = null;
+      this.prompt = null;
+      this.loadUsage(cx);
+      cx.notify();
+    });
+  }
+
+  async runMove(cx, name) {
+    const term = this.term();
+    const fg = async () => {
+      try { return JSON.parse((await hc(["get", term, "--json"])).stdout || "{}").foreground ?? null; } catch { return null; }
+    };
+    const isShell = (f) => /^-?(zsh|bash|sh|fish|dash)$/.test(f?.name ?? "");
+    if (!(await this.promptReady(cx))) return "Clear what is typed in the terminal, or close its menu, and try again.";
+    const plan = JSON.parse((await exec(HELPER(), ["handoff", this.sid(), name], { timeout: 15000 })).stdout || "{}");
+    if (!plan.command) return "The helper couldn't work out how to start it.";
+    const claude = await fg();
+    await hc(["keys", term, "/", "e", "x", "i", "t", "enter"]);
+    let f = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(cx, 250);
+      f = await fg();
+      if (isShell(f) && f.pid !== claude?.pid) break;
+    }
+    if (!isShell(f)) return "Claude didn't close. Look in the terminal: it may be asking something.";
+    hc(["send", term, plan.command]).catch(() => {}); // returns once a turn starts, and none will
+    // Claude may ask to trust the folder, and whether to copy the session: shown here as cards.
+    let started = false;
+    for (let i = 0; i < 600; i++) {
+      await sleep(cx, 500);
+      const text = (await hc(["read", term])).stdout ?? "";
+      const pr = menuOnScreen(text) ? readPrompt(text) : null;
+      if (JSON.stringify(pr) !== JSON.stringify(this.prompt)) {
+        if (pr && !this.prompt && this.atEnd()) this.follow(cx);
+        this.prompt = pr;
+        cx.notify();
+      }
+      if (i % 4 === 3) {
+        const now = await fg();
+        if (!isShell(now)) started = true;
+        else if (started) return "Claude closed before continuing the session.";
+      }
+      if (started && !pr && promptVisible(text)) break;
+    }
+    if (plan.fork) this.switchTo(plan.id, cx);
+    return null;
+  }
+
   textButton(p, id, label, fn) {
     return div().id(id).px(10).py(5).rounded(8).text_size(T.foot).text_color(p.dim).cursor_pointer()
       .hover((s) => s.bg(p.hover).text_color(p.text)).on_click(fn).child(label);
   }
 
   composer(p, cx) {
+    const notice = this.accountNotice(p);
     const st = this.status();
     const working = st === "working";
     const empty = !this.box.value().trim() && !this.files.length;
@@ -1240,6 +1348,7 @@ export default class ClaudeChat extends View {
     return h_flex().id("cc-composer").w_full().flex_none().justify_center().px(28).pt(6).pb(12)
       .on_key_down((e, cx) => this.composerKey(e, cx))
       .child(v_flex().w_full().max_w(COLUMN).gap(6)
+        .when(Boolean(notice), (el) => el.child(notice))
         .when(this.sugg.length > 0, (el) => el.child(this.suggestions(p)))
         // One row, as in the desktop app: + on the left, the text, then the buttons. 56 px tall,
         // 17.5 px corners (its 14 px at 125%).
@@ -1441,7 +1550,7 @@ export default class ClaudeChat extends View {
           .when(start != null, (el) => el.child(div().text_color(p.faint).child(elapsed(Date.now() - start))))
           .child(svg(ICON(this.activityOpen ? "chevron-down" : "chevron-right")).size(isz(13)).flex_none().text_color(p.faint)))
         .when(this.activityOpen && Boolean(step), (el) => el.child(div().pl(24).text_size(T.code).text_color(p.faint).child(step)))));
-    } else if (st === "blocked") rows.push(this.row(this.ask(p)));
+    } else if (st === "blocked" || (this.moving && this.prompt)) rows.push(this.row(this.ask(p)));
     rows.push(div().h(24).flex_none());
     if (this.toEnd) {
       this.toEnd = false;

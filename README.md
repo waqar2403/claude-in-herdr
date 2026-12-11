@@ -36,7 +36,7 @@ The desktop app loses your chats when you switch accounts. Here every account se
 
 1. Click your name at the bottom of the sidebar, then **Add another account**, and sign in with `/login` in the tab that opens.
 2. Click an account to switch. New sessions start on it, and the usage ring shows its limits.
-3. To move an open session, use **Continue on <account>** in its ⋯ menu. Claude may ask which account to use on your next message.
+3. An open session keeps the account it runs on. To move it, use **Continue on <account>** above its message box (it shows when the session isn't on the checked account, or its account is out of usage), or in its ⋯ menu. A session belongs to the account that started it, so Claude Code asks before copying it to another account: answer in the chat.
 
 Each account is its own config folder in `~/.claude-accounts` with its own login. Sessions, settings, CLAUDE.md, skills and history are shared through links to `~/.claude`. Plugins and MCP servers stay per account. Your organization may block continuing a work session on a personal account.
 

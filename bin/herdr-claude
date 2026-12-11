@@ -30,7 +30,7 @@ This script only finds them and opens them in Herdr; it never copies or edits a 
                                      linked to the same sessions, settings and skills as ~/.claude
   herdr-claude launch [--account N] [claude args]  runs claude with that account (default: the one in use)
 """
-import glob, json, os, re, shlex, shutil, subprocess, sys, time
+import glob, json, os, re, shlex, shutil, subprocess, sys, time, uuid
 
 HOME = os.path.expanduser("~")
 PROJECTS = os.path.join(HOME, ".claude", "projects")
@@ -1035,9 +1035,51 @@ def cmd_usage(args):
         if d:
             session = {k: d.get(k) for k in ("model", "effort", "cost", "context_window", "received_at")}
     account = (terminal or {}).get("account") or active_account()
-    who = next((x for x in (read_json(ACCOUNTS_CACHE) or {}).get("accounts", []) if x.get("name") == account), {})
+    known = [{"name": x.get("name"), "label": x.get("email") or x.get("displayName") or x.get("name")}
+             for x in (read_json(ACCOUNTS_CACHE) or {}).get("accounts", []) if valid_account(x.get("name") or "")]
+    who = next((x for x in known if x["name"] == account), {})
     print(json.dumps({"session": session, "plan": read_json(plan_path(account)), "terminal": terminal,
-                      "account": account, "account_label": who.get("email") or who.get("displayName")}))
+                      "account": account, "account_label": who.get("label"),
+                      # the account the tab's Claude runs on (null until its status line has run),
+                      # the one new sessions start on, and every account, for "Continue on"
+                      "session_account": (terminal or {}).get("account"), "active": active_account(),
+                      "accounts": known}))
+
+
+def account_uuid(name):
+    cfg = os.path.join(account_dir(name) if name != "default" else HOME, ".claude.json")
+    return ((read_json(cfg) or {}).get("oauthAccount") or {}).get("accountUuid")
+
+
+def session_owner(sid):
+    """The account that started a session, as Claude Code records it in the transcript."""
+    path = next(iter(glob.glob(os.path.join(PROJECTS, "*", f"{sid}.jsonl"))), None)
+    if not path:
+        return None
+    with open(path, "rb") as f:
+        data = f.read()
+    at = data.rfind(b'"ownerAccountUuid":"')
+    if at < 0:
+        return None
+    start = at + len(b'"ownerAccountUuid":"')
+    return data[start:data.find(b'"', start)].decode(errors="replace")
+
+
+def cmd_handoff(args):
+    """The shell command that continues session <id> on <account>, for the chat view's "Continue
+    on". Claude Code keeps a session with the account that started it: on another account it
+    copies it first, after asking. Resuming as a fork with an id chosen here lets the chat view
+    follow the copy."""
+    if len(args) < 2 or not valid_account(args[1]):
+        sys.exit("usage: herdr-claude handoff <session id> <account>")
+    sid, name = args[0], args[1]
+    owner, mine = session_owner(sid), account_uuid(name)
+    fork = bool(owner and mine and owner != mine)
+    new = str(uuid.uuid4()) if fork else sid
+    argv = [os.path.realpath(__file__), "launch", "--account", name, "--resume", sid]
+    if fork:
+        argv += ["--fork-session", "--session-id", new]
+    print(json.dumps({"command": shlex.join(argv), "fork": fork, "id": new}))
 
 
 def cmd_terminals(_args):
@@ -1345,7 +1387,7 @@ def main():
     {"list": cmd_list, "open": cmd_open, "setup": cmd_setup, "index": cmd_index,
      "set": cmd_set, "rename": cmd_rename, "search": cmd_search, "chat": cmd_chat,
      "statusline": cmd_statusline, "usage": cmd_usage, "terminals": cmd_terminals,
-     "commands": cmd_commands, "paste-image": cmd_paste_image, "keep": cmd_keep, "account": cmd_account,
+     "commands": cmd_commands, "paste-image": cmd_paste_image, "keep": cmd_keep, "handoff": cmd_handoff, "account": cmd_account,
      "launch": cmd_launch, "config": cmd_config, "look": cmd_look}.get(
         cmd, lambda _: sys.exit(f"unknown command {cmd}\n{__doc__}"))(rest)
 
