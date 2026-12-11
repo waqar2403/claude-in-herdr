@@ -26,8 +26,18 @@ cd claude-in-herdr && ./install.sh
 
 Optional: `herdr-claude setup` opens your recent sessions as tabs.
 
-Each extra account keeps its own login, plugins and MCP servers in `~/.claude-accounts`. Remove one with `herdr-claude account remove <name>`.
-
 The installer adds a status line to `~/.claude/settings.json` (skipped if you have one). Remove everything with `./install.sh --uninstall`.
+
+## Multiple accounts
+
+The desktop app loses your chats when you switch accounts. Here every account sees the same sessions.
+
+1. Click your name at the bottom of the sidebar, then **Add another account**, and sign in with `/login` in the tab that opens.
+2. Click an account to switch. New sessions start on it, and the usage ring shows its limits.
+3. To move an open session, use **Continue on <account>** in its ⋯ menu. Claude may ask which account to use on your next message.
+
+Each account is its own config folder in `~/.claude-accounts` with its own login. Sessions, settings, CLAUDE.md, skills and history are shared through links to `~/.claude`. Plugins and MCP servers stay per account. Your organization may block continuing a work session on a personal account.
+
+From a terminal: `herdr-claude account list`, `herdr-claude launch --account <name>`, `herdr-claude account remove <name>`.
 
 Tested with Herdr 0.1.18 and Claude Code 2.1.345.
