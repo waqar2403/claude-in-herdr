@@ -2,7 +2,7 @@
 
 The Claude Code desktop app experience in the terminal: a layout and two mods for [Herdr](https://herdr.dev) that run the `claude` CLI.
 
-![Chat view](preview.png)
+![Sessions sidebar and chat view](preview.png)
 
 ## Features
 
