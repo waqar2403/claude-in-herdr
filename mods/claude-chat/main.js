@@ -1238,10 +1238,15 @@ export default class ClaudeChat extends View {
     const u = this.usage;
     const accounts = u?.accounts ?? [];
     const mine = u?.session_account;
-    if (accounts.length < 2 || !mine || !this.term()) return null;
+    if (accounts.length < 2 || !this.term()) return null;
     const label = (n) => accounts.find((a) => a.name === n)?.label ?? n;
     const bar = v_flex().id("cc-acct").px(14).py(10).gap(8).rounded(12).bg(p.bubble).text_size(T.foot);
     if (this.moving) return bar.child(div().text_color(p.dim).child(`Continuing on ${label(this.moving)}\u2026`));
+    // The helper moves a session by itself when its account runs out ("Switch when one runs out").
+    if (u.moving) {
+      return bar.child(div().text_color(p.dim).child(`${label(u.moving.from)} is out of usage. Continuing on ${label(u.moving.to)}\u2026`));
+    }
+    if (!mine) return null;
     const r = u.plan?.rate_limits;
     const full = [r?.five_hour, r?.seven_day].some((w) => (w?.used_percentage ?? 0) >= 99.5);
     const last = [...this.events].reverse().find((e) => e.k === "text" || e.k === "tool");
@@ -1264,7 +1269,7 @@ export default class ClaudeChat extends View {
   // session. Claude Code keeps a session with the account that started it, so on another account
   // it asks first and continues in a copy. Its questions show here as cards, for you to answer.
   moveTo(cx, name) {
-    if (this.moving || !this.term()) return;
+    if (this.moving || this.usage?.moving || !this.term()) return;
     if (this.status() === "working") {
       notify({ title: "Claude is working", body: "Wait for it to finish, or stop it, then try again.", level: "error" });
       return;

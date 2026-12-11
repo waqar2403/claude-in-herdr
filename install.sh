@@ -1,6 +1,7 @@
 #!/bin/sh
-# Installs claude-in-herdr: the helper, two mods, the "claude" layout and the
-# Claude Code status line. Run it again to update. `./install.sh --uninstall` removes it.
+# Installs claude-in-herdr: the helper, two mods, the "claude" layout, and the
+# Claude Code status line and usage limit hook. Run it again to update.
+# `./install.sh --uninstall` removes it.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -12,29 +13,49 @@ mods="claude-sessions claude-chat"
 
 herdr=$([ -x "$bin/herdr-app" ] && echo "$bin/herdr-app" || command -v herdr-app || true)
 
-# Adds our status line to Claude Code's settings, or removes it. Never replaces someone else's.
-statusline() {
-  python3 - "$settings" "$bin/herdr-claude statusline" "$1" <<'EOF'
+# Adds our status line and our hook to Claude Code's settings, or removes them. Never replaces
+# someone else's status line.
+claude_settings() {
+  python3 - "$settings" "$bin/herdr-claude" "$1" <<'EOF'
 import json, os, shutil, sys
-path, cmd, mode = sys.argv[1:]
+path, helper, mode = sys.argv[1:]
+line, hook = f"{helper} statusline", f"{helper} limit-hit"
 try:
     s = json.load(open(path))
 except FileNotFoundError:
     s = {}
+before = json.dumps(s, sort_keys=True)
 cur = (s.get("statusLine") or {}).get("command")
+# StopFailure, for rate limits: with "Switch when one runs out" on, a session whose account
+# runs out continues on another one.
+groups = (s.get("hooks") or {}).get("StopFailure") or []
+ours = [g for g in groups if any(h.get("command") == hook for h in g.get("hooks") or [])]
 if mode == "remove":
-    if cur != cmd:
-        sys.exit()
-    del s["statusLine"]
-    print("  removed the status line from ~/.claude/settings.json")
-elif cur == cmd:
-    sys.exit()
-elif cur:
-    print(f"  kept your status line ({cur}).\n  Usage in the chat needs: {cmd}")
-    sys.exit()
+    if cur == line:
+        del s["statusLine"]
+        print("  removed the status line from ~/.claude/settings.json")
+    if ours:
+        rest = [g for g in groups if g not in ours]
+        if rest:
+            s["hooks"]["StopFailure"] = rest
+        else:
+            del s["hooks"]["StopFailure"]
+            if not s["hooks"]:
+                del s["hooks"]
+        print("  removed the usage limit hook from ~/.claude/settings.json")
 else:
-    s["statusLine"] = {"type": "command", "command": cmd, "refreshInterval": 30}
-    print("  added a status line to ~/.claude/settings.json (it records usage for the chat)")
+    if cur and cur != line:
+        print(f"  kept your status line ({cur}).\n  Usage in the chat needs: {line}")
+    elif not cur:
+        s["statusLine"] = {"type": "command", "command": line, "refreshInterval": 30}
+        print("  added a status line to ~/.claude/settings.json (it records usage for the chat)")
+    if not ours:
+        s.setdefault("hooks", {}).setdefault("StopFailure", []).append(
+            {"matcher": "rate_limit", "hooks": [{"type": "command", "command": hook, "timeout": 10}]})
+        print("  added a hook to ~/.claude/settings.json (it moves a session when its account runs out,"
+              " if you turn that on)")
+if json.dumps(s, sort_keys=True) == before:
+    sys.exit()
 if os.path.exists(path):
     shutil.copy(path, path + ".bak-claude-in-herdr")
 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -49,7 +70,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   rm -f "$bin/herdr-claude" "${app:?}/layouts/claude.json" "${app:?}"/fonts/AnthropicInterface-*.ttf
   rm -rf "${app:?}/claude-icons" "$HOME/.claude/herdr-look"
   for m in $mods; do rm -rf "${app:?}/mods/$m"; done
-  statusline remove
+  claude_settings remove
   echo "Removed. Your sessions and transcripts were not touched."
   exit 0
 fi
@@ -74,7 +95,7 @@ cp "$here/layouts/claude.json" "$app/layouts/claude.json"
 echo "  copied the mods and the layout"
 [ -d "$backup" ] && echo "  earlier copies are in $backup"
 
-statusline add
+claude_settings add
 
 # The desktop app's font and icons, built from the Claude app on this computer (nothing of
 # Anthropic's ships in this repo). Without the app the views use the system font.

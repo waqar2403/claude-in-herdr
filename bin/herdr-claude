@@ -1023,13 +1023,13 @@ def read_json(path):
 def cmd_usage(args):
     """{"session": what the status line last got for that session, or null, "plan": the plan limits,
     "terminal": {"session_id", "at"} for --terminal T}"""
-    session, terminal = None, None
+    session, terminal, terminal_id = None, None, None
     if "--terminal" in args:
         i = args.index("--terminal")
         tid = args[i + 1] if i + 1 < len(args) else ""
         args = args[:i] + args[i + 2:]
         if tid and "/" not in tid:
-            terminal = read_json(os.path.join(TERM_DIR, f"{tid}.json"))
+            terminal, terminal_id = read_json(os.path.join(TERM_DIR, f"{tid}.json")), tid
     if args and "/" not in args[0]:
         d = read_json(os.path.join(USAGE_DIR, f"{args[0]}.json")) or {}
         if d:
@@ -1043,7 +1043,7 @@ def cmd_usage(args):
                       # the account the tab's Claude runs on (null until its status line has run),
                       # the one new sessions start on, and every account, for "Continue on"
                       "session_account": (terminal or {}).get("account"), "active": active_account(),
-                      "accounts": known}))
+                      "accounts": known, "auto": auto_switch(), "moving": moving_in(terminal_id)}))
 
 
 def account_uuid(name):
@@ -1070,16 +1070,262 @@ def cmd_handoff(args):
     on". Claude Code keeps a session with the account that started it: on another account it
     copies it first, after asking. Resuming as a fork with an id chosen here lets the chat view
     follow the copy."""
+    if len(args) >= 3 and args[1] == "--next":  # the best other account than args[2]
+        name = next_account(args[2])
+        if not name:
+            until = [account_room(n)["until"] for n in account_names() if n != args[2]]
+            soon = min((u for u in until if u), default=None)
+            print(json.dumps({"error": "Every other account is out of usage too.", "until": soon}))
+            return
+        args = [args[0], name]
     if len(args) < 2 or not valid_account(args[1]):
-        sys.exit("usage: herdr-claude handoff <session id> <account>")
-    sid, name = args[0], args[1]
+        sys.exit("usage: herdr-claude handoff <session id> <account> | <session id> --next <current account>")
+    print(json.dumps(handoff_plan(args[0], args[1])))
+
+
+def handoff_plan(sid, name, extra=()):
     owner, mine = session_owner(sid), account_uuid(name)
     fork = bool(owner and mine and owner != mine)
     new = str(uuid.uuid4()) if fork else sid
-    argv = [os.path.realpath(__file__), "launch", "--account", name, "--resume", sid]
+    argv = [os.path.realpath(__file__), "launch", "--account", name, "--resume", sid, *extra]
     if fork:
         argv += ["--fork-session", "--session-id", new]
-    print(json.dumps({"command": shlex.join(argv), "fork": fork, "id": new}))
+    return {"command": shlex.join(argv), "fork": fork, "id": new, "account": name}
+
+
+# ---- when an account runs out ----------------------------------------------------------------
+# install.sh adds a StopFailure hook for rate limits: `herdr-claude limit-hit`. When a turn ends
+# on the plan's usage limit, in a Herdr terminal, with "Switch when one runs out" on, it starts
+# `herdr-claude move` in the background. That closes Claude, opens the same session on the account
+# with the most room left, answers Claude Code's questions about copying the session there (the
+# switch is what you agreed to), and tells Claude to carry on. Folder trust is left to you. The
+# conversation and your files carry over; commands running in the background stop. This runs
+# outside Herdr's views, as a view in a background tab doesn't run.
+
+MOVES_DIR = os.path.join(USAGE_DIR, "moves")
+LIMIT_TEXT = re.compile(r"^You've (hit|reached) your .*limit", re.I)
+SHELL_NAME = re.compile(r"^-?(zsh|bash|sh|fish|dash)$")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CARRY_ON = ("Your last turn stopped because the account ran out of usage. This session has moved to "
+            "another account with usage left: carry on from where you stopped, with what I last asked "
+            "for. Anything that was running in the background stopped with the move, so start it "
+            "again if it is still needed.")
+
+
+def hc(*args, timeout=20):
+    """Herdr's terminal control, as a plain client. Run as the terminal this is in, what it
+    sends would be marked as coming from another agent."""
+    env = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE")}
+    exe = shutil.which("hc") or os.path.join(HOME, ".local", "bin", "hc")
+    try:
+        return subprocess.run([exe, *args], capture_output=True, text=True, env=env, timeout=timeout).stdout or ""
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def screen_lines(text):
+    return [l.strip() for l in (text or "").split("\n") if l.strip()]
+
+
+def prompt_empty(text):
+    """Claude's prompt is on screen with nothing typed in it, and no menu is open."""
+    ls = screen_lines(text)
+    return "❯" in ls[-8:] and not any("Select model" in l for l in ls[-30:])
+
+
+def prompt_visible(text):
+    """Claude's reply box is on screen: a line starting with ❯ right under its top rule."""
+    ls = screen_lines(text)
+    return any(ls[i].startswith("❯") and re.match(r"^─{3,}", ls[i - 1])
+               for i in range(len(ls) - 1, max(0, len(ls) - 25), -1))
+
+
+def menu_on_screen(text):
+    """One of Claude Code's own questions is on screen: they end with this."""
+    return bool(re.search(r"enter to (confirm|select|continue)|esc to (cancel|exit)",
+                          "\n".join(screen_lines(text)[-8:]), re.I))
+
+
+def menu_choices(text):
+    """The choices of the menu at the bottom of Claude's screen, and which one ❯ marks. The
+    choices start in the column of the text after ❯. ❯ also marks each message you sent (with
+    its result under ⎿) and the reply box: those aren't menus."""
+    lines = [re.sub(r"[│╭╮╰╯┌┐└┘]", " ", l).rstrip() for l in (text or "").split("\n")]
+    lo = max(0, len(lines) - 45)
+    col = lambda l: len(l) - len(l.lstrip()) if l.strip() else -1
+    for i in range(len(lines) - 1, lo - 1, -1):
+        m = re.match(r"^(\s*❯\s+)\S", lines[i])
+        if not m:
+            continue
+        k0, block = len(m.group(1)), [i]
+        for j in range(i - 1, lo - 1, -1):
+            if col(lines[j]) != k0:
+                break
+            block.insert(0, j)
+        for j in range(i + 1, len(lines)):
+            if col(lines[j]) != k0:
+                break
+            block.append(j)
+        if len(block) < 2 or any(lines[j].lstrip().startswith("⎿") for j in block):
+            continue
+        return [lines[j].replace("❯", " ").strip() for j in block], block.index(i)
+    return None
+
+
+def copy_answer(text):
+    """The keys that agree to copy the session to this account, when Claude asks that."""
+    got = menu_choices(text) if menu_on_screen(text) else None
+    if not got:
+        return None
+    labels, at = got
+    tail = " ".join(screen_lines(text)[-20:])
+    for n, label in enumerate(labels):
+        if re.match(r"^Copy to .+ and continue$", label, re.I) or (
+                label.lower() == "continue" and "Copy this session to" in tail):
+            return ["down" if n > at else "up"] * abs(n - at) + ["enter"]
+    return None
+
+
+def cmd_limit_hit(_args):
+    """The StopFailure hook. Quick: the move runs on in the background."""
+    try:
+        d = json.load(sys.stdin)
+    except ValueError:
+        return
+    tid, sid = os.environ.get("HC_TERMINAL_ID"), d.get("session_id")
+    if d.get("error") != "rate_limit" or not tid or not sid or not auto_switch():
+        return
+    if not LIMIT_TEXT.match((d.get("last_assistant_message") or "").strip()):
+        return  # a short burst of too many requests: the plan isn't out
+    argv = [os.path.realpath(__file__), "move", tid, sid,
+            "--from", account_of_dir(os.environ.get("CLAUDE_CONFIG_DIR")) or "default"]
+    model = d.get("model") or ""
+    if model:
+        if ((d.get("context_window") or {}).get("context_window_size") or 0) >= 1000000 and "[1m]" not in model:
+            model += "[1m]"
+        argv += ["--model", model]
+    if (d.get("effort") or {}).get("level") in EFFORTS:
+        argv += ["--effort", d["effort"]["level"]]
+    os.makedirs(MOVES_DIR, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+    with open(os.path.join(MOVES_DIR, "moves.log"), "a") as log:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
+
+
+def cmd_move(args):
+    if len(args) < 2:
+        sys.exit("usage: herdr-claude move <terminal> <session id> --from <account> [--model m] [--effort e]")
+    tid, sid = args[0], args[1]
+    opt = lambda k: args[args.index(k) + 1] if k in args[:-1] else None
+    src = opt("--from") or "default"
+    say = lambda msg: print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {tid} {sid[:8]}: {msg}", flush=True)
+    name = next_account(src)
+    if not name:
+        say(f"{src} is out of usage and so is every other account")
+        return
+    state = os.path.join(MOVES_DIR, f"{tid}.json")
+    cur = read_json(state)
+    if cur and pid_alive(cur.get("pid")):
+        say("a move is already running in this terminal")
+        return
+    # If the usage Claude last reported for an account is out of date, the session could land on
+    # one that is out too, and move again. Three moves in ten minutes is enough.
+    recent_file = os.path.join(MOVES_DIR, "recent.json")
+    recent = {t: [x for x in at if x > time.time() - 600] for t, at in (read_json(recent_file) or {}).items()}
+    if len(recent.get(tid, [])) >= 3:
+        say("moved three times in ten minutes: stopping here")
+        return
+    recent[tid] = recent.get(tid, []) + [time.time()]
+    write_json(recent_file, {t: at for t, at in recent.items() if at})
+    extra = [x for k in ("--model", "--effort") if opt(k) for x in (k, opt(k))]
+    write_json(state, {"pid": os.getpid(), "from": src, "to": name, "session": sid, "at": time.time()})
+    try:
+        err = move_session(tid, sid, name, extra, say)
+        say(err or f"continued on {name}")
+    finally:
+        if os.path.exists(state):
+            os.remove(state)
+
+
+def moving_in(tid):
+    """The account a session in this terminal is moving to, while `move` runs there."""
+    d = read_json(os.path.join(MOVES_DIR, f"{tid}.json")) if tid else None
+    return {"to": d.get("to"), "from": d.get("from")} if d and pid_alive(d.get("pid")) else None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (TypeError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+
+
+def move_session(tid, sid, name, extra, say):
+    def fg():
+        try:
+            return json.loads(hc("get", tid, "--json") or "{}").get("foreground") or {}
+        except ValueError:
+            return {}
+    shell = lambda f: bool(SHELL_NAME.match(f.get("name") or ""))
+    # Back at Claude's prompt after the error, with nothing typed there. Grey hint text and typed
+    # text look the same on screen: a space hides the hint and keeps what was typed.
+    for _ in range(60):
+        time.sleep(1)
+        text = hc("read", tid)
+        if text is None or shell(fg()):
+            return "Claude isn't running in this terminal any more"
+        if prompt_empty(text):
+            break
+        if prompt_visible(text) and not menu_on_screen(text):
+            hc("keys", tid, "space")
+            time.sleep(0.3)
+            after = hc("read", tid)
+            hc("keys", tid, "backspace")
+            if prompt_empty(after):
+                break
+            return "something is typed in Claude's prompt, so it was left alone"
+    else:
+        return "Claude's prompt didn't come back"
+    claude = fg()
+    hc("keys", tid, "/", "e", "x", "i", "t", "enter")
+    for _ in range(40):
+        time.sleep(0.25)
+        f = fg()
+        if shell(f) and f.get("pid") != claude.get("pid"):
+            break
+    else:
+        return "Claude didn't close"
+    plan = handoff_plan(sid, name, extra)
+    say(f"opening it on {name}" + (f" as a copy, {plan['id']}" if plan["fork"] else ""))
+    hc("send", tid, plan["command"], timeout=3)  # it waits for a turn, and none will start
+    started, sent_at = False, None
+    for i in range(1200):  # ten minutes, for an answer about folder trust
+        time.sleep(0.5)
+        text = hc("read", tid) or ""
+        keys = copy_answer(text)
+        if keys:
+            hc("keys", tid, *keys)
+            say("agreed to copy the session")
+            time.sleep(1)
+            continue
+        if menu_on_screen(text):
+            continue  # a question for you, such as folder trust
+        if i % 4 == 3:
+            if not shell(fg()):
+                started = True
+            elif started:
+                return "Claude closed before the session continued"
+        if not started or not prompt_visible(text):
+            continue
+        if sent_at is None:
+            hc("send", tid, CARRY_ON, timeout=60)  # returns once Claude starts on it
+            sent_at = i
+        elif i - sent_at > 20:
+            return None
+    return "gave up waiting: Claude didn't get back to its prompt"
 
 
 def cmd_terminals(_args):
@@ -1137,6 +1383,48 @@ def account_of_dir(d):
     if os.path.dirname(d) == os.path.realpath(ACCOUNTS_DIR):
         return os.path.basename(d)
     return None
+
+
+def set_active(name):
+    write_json(ACTIVE_FILE, {**(read_json(ACTIVE_FILE) or {}), "active": name})
+
+
+def auto_switch():
+    """Whether a session whose account runs out of usage continues on another one by itself."""
+    return bool((read_json(ACTIVE_FILE) or {}).get("auto_switch"))
+
+
+def account_room(name, now=None):
+    """How much of its limits an account has used, as its sessions last reported:
+    {"five_hour": %, "seven_day": % (None when unknown), "full": bool, "until": when it frees up}.
+    A window whose reset time has passed counts as unused."""
+    now = now or time.time()
+    limits = (read_json(plan_path(name)) or {}).get("rate_limits") or {}
+    out = {"five_hour": None, "seven_day": None, "full": False, "until": None}
+    for key in ("five_hour", "seven_day"):
+        w = limits.get(key) if isinstance(limits.get(key), dict) else {}
+        pct, at = w.get("used_percentage"), w.get("resets_at")
+        if at and at <= now:
+            pct = 0
+        out[key] = pct
+        if pct is not None and pct >= 99.5:
+            out["full"] = True
+            out["until"] = max(out["until"] or 0, at or 0) or None
+    return out
+
+
+def next_account(current):
+    """The account a session should continue on when `current` runs out: the checked one if it
+    has room, else the one with the most room. None when every other account is out too."""
+    cache = {a.get("name"): a for a in (read_json(ACCOUNTS_CACHE) or {}).get("accounts", [])}
+    options = []
+    for n in account_names():
+        if n == current or cache.get(n, {}).get("loggedIn") is False:
+            continue
+        room = account_room(n)
+        if not room["full"]:
+            options.append((n != active_account(), room["five_hour"] or 0, room["seven_day"] or 0, n))
+    return min(options)[3] if options else None
 
 
 def active_account():
@@ -1245,11 +1533,16 @@ def cmd_account(args):
         active = active_account()
         for a in accounts:
             a["active"] = a["name"] == active
-        print(json.dumps({"active": active, "accounts": accounts}))
+            a["room"] = account_room(a["name"])
+        print(json.dumps({"active": active, "accounts": accounts, "auto": auto_switch()}))
+    elif sub == "auto" and len(args) > 1 and args[1] in ("on", "off"):
+        write_json(ACTIVE_FILE, {**(read_json(ACTIVE_FILE) or {}), "active": active_account(),
+                                 "auto_switch": args[1] == "on"})
+        print(json.dumps({"auto": args[1] == "on"}))
     elif sub == "use" and len(args) > 1:
         if not valid_account(args[1]):
             sys.exit(f"no account {args[1]}")
-        write_json(ACTIVE_FILE, {"active": args[1]})
+        set_active(args[1])
         print(json.dumps({"active": args[1]}))
     elif sub == "add":
         os.makedirs(ACCOUNTS_DIR, exist_ok=True)
@@ -1258,7 +1551,7 @@ def cmd_account(args):
             n += 1
         name = f"account-{n}"
         ensure_account(name)
-        write_json(ACTIVE_FILE, {"active": name})
+        set_active(name)
         print(json.dumps({"name": name, "dir": account_dir(name)}))
     elif sub == "remove" and len(args) > 1 and args[1] != "default":
         name = args[1]
@@ -1267,10 +1560,10 @@ def cmd_account(args):
         subprocess.run([claude_bin(), "auth", "logout"], env=claude_env(name), capture_output=True, timeout=30)
         shutil.rmtree(account_dir(name))  # its links go, not what they point to
         if (read_json(ACTIVE_FILE) or {}).get("active") == name:
-            write_json(ACTIVE_FILE, {"active": "default"})
+            set_active("default")
         print(json.dumps({"removed": name}))
     else:
-        sys.exit("usage: herdr-claude account list [--refresh] | add | use <name> | remove <name>")
+        sys.exit("usage: herdr-claude account list [--refresh] | add | use <name> | remove <name> | auto on|off")
 
 
 def cmd_launch(args):
@@ -1388,6 +1681,7 @@ def main():
      "set": cmd_set, "rename": cmd_rename, "search": cmd_search, "chat": cmd_chat,
      "statusline": cmd_statusline, "usage": cmd_usage, "terminals": cmd_terminals,
      "commands": cmd_commands, "paste-image": cmd_paste_image, "keep": cmd_keep, "handoff": cmd_handoff, "account": cmd_account,
+     "limit-hit": cmd_limit_hit, "move": cmd_move,
      "launch": cmd_launch, "config": cmd_config, "look": cmd_look}.get(
         cmd, lambda _: sys.exit(f"unknown command {cmd}\n{__doc__}"))(rest)
 

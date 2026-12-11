@@ -472,6 +472,15 @@ export default class ClaudeSessions extends View {
     });
   }
 
+  // "Switch accounts when one runs out": read by each chat view from the helper.
+  setAutoSwitch(cx, on) {
+    if (this.accounts) { this.accounts = { ...this.accounts, auto: on }; cx.notify(); }
+    cx.spawn(async (cx) => {
+      await exec(HELPER(), ["account", "auto", on ? "on" : "off"], { timeout: 15000 });
+      this.loadAccounts(cx);
+    });
+  }
+
   activeAccount() {
     return this.accounts?.accounts.find((a) => a.active) ?? null;
   }
@@ -885,6 +894,17 @@ export default class ClaudeSessions extends View {
         (_e, cx) => (a.active && a.loggedIn ? (this.accountsOpen = false, cx.notify()) : this.useAccount(cx, a)))))
       .child(row("acct-add", div().size(28).flex_none().rounded(14).border(1).border_color(p.line).flex().items_center().justify_center()
         .child(svg(OWN("user-plus")).size(isz(14)).text_color(p.dim)), "Add another account", null, null, (_e, cx) => this.addAccount(cx)))
+      .when(list.length > 1, (el) => {
+        const on = Boolean(this.accounts?.auto);
+        return el.child(h_flex().id("acct-auto").min_h(48).px(8).gap(10).rounded(8).items_center().cursor_pointer()
+          .hover((s) => s.bg(p.hover)).on_click((_e, cx) => this.setAutoSwitch(cx, !on))
+          .child(div().w(28).flex_none().flex().justify_center().child(svg(OWN("arrow-right-left")).size(isz(15)).text_color(p.dim)))
+          .child(v_flex().flex_1().min_w(0)
+            .child(div().text_size(T.body).text_color(p.text).child("Switch when one runs out"))
+            .child(div().text_size(T.cap).text_color(p.faint).child("A session that hits its limit continues on another account")))
+          .child(h_flex().w(30).h(18).flex_none().px(2).rounded(9).items_center().bg(on ? p.text : p.track)
+            .when(on, (el) => el.justify_end()).child(div().size(14).rounded(7).bg(on ? p.bg : p.text))));
+      })
       .child(div().mx(8).my(4).h(1).bg(p.line))
       .child(h_flex().id("acct-claude-settings").h(36).px(8).gap(10).rounded(8).items_center().cursor_pointer()
         .text_size(T.body).text_color(p.text).hover((s) => s.bg(p.hover))
@@ -897,7 +917,7 @@ export default class ClaudeSessions extends View {
         .child(div().w(28).flex().justify_center().child(svg(ICON("monitor")).size(isz(15))))
         .child("Herdr settings"))
       .child(div().px(8).pt(4).pb(6).text_size(T.cap).text_color(p.faint)
-        .child("New sessions start on the checked account. A session already open keeps its account: its chat shows a button to continue it on the checked one."));
+        .child("New sessions start on the checked account. An open session keeps its own, and its chat has a button to continue it on another."));
   }
 
   // ---- plan usage -------------------------------------------------------------------------
