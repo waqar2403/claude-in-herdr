@@ -11,6 +11,7 @@ The Claude Code desktop app experience in the terminal: a layout and two mods fo
 - **Composer**: slash command suggestions, file and image attachments, drag and drop, stop.
 - **Model menu**: model, effort and Ultracode, for the current session only.
 - **Usage**: context ring and plan limits.
+- **Claude settings**: default model, effort, permission mode, output style, permission rules, environment variables, MCP servers and plugins, from the account menu.
 - **Accounts**: switch between Claude accounts (work and personal) from the sidebar. Every account sees the same sessions, and an open session can continue on another account.
 - **Stays in sync**: follows `/clear` and `/resume`, and reopens your tabs after a restart.
 

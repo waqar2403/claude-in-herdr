@@ -20,6 +20,7 @@ import {
   props, openOverlay, closeOverlay, nextCommand, shared, setShared, notify, setBadge,
 } from "herdr";
 import * as fs from "fs/promises";
+import { initSettings, renderSettings } from "./settings.js";
 
 const HELPER = () => `${home()}/.local/bin/herdr-claude`;
 const REFRESH_MS = 20000;
@@ -240,6 +241,8 @@ function bar(p, pct) {
   return div().w_full().h(6).rounded(3).bg(p.track).child(div().h_full().rounded(3).bg(fillFor(p, pct)).w(`${Math.round(f * 100)}%`));
 }
 
+const openSettings = (page) => openOverlay({ mod: "claude-sessions", kind: "dialog", width: 820, height: 620, props: { settings: true, page } });
+
 // Claude waits at an empty prompt, with no dialog over it.
 function promptReady(text) {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8);
@@ -259,8 +262,9 @@ const dots = (color) => h_flex().gap(2.5).items_center().children([0, 1, 2].map(
 export default class ClaudeSessions extends View {
   init(_props, cx) {
     const p = props() ?? {};
-    this.mode = p.bar ? "bar" : p.menu ? "menu" : p.rename ? "rename" : "list";
+    this.mode = p.bar ? "bar" : p.menu ? "menu" : p.rename ? "rename" : p.settings ? "settings" : "list";
     if (this.mode === "rename") return this.initRename(p.rename);
+    if (this.mode === "settings") return initSettings(this);
     if (this.mode !== "list") return;
     this.rows = null; // null until the first read: the loading state
     this.error = null;
@@ -297,6 +301,8 @@ export default class ClaudeSessions extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "refresh") this.refresh(cx);
+        if (c === "settings") openSettings();
+        if (c === "open-config") this.openInClaude(cx, null, "/config", "Config");
         if (c === "continue") { const m = shared("claude-sessions.continue"); if (m) this.continueOn(cx, m); }
         if (c === "restore-reload") {
           try { this.restore = JSON.parse(await fs.readFile(RESTORE_FILE(), "utf8")); } catch { this.restore = {}; }
@@ -503,22 +509,29 @@ export default class ClaudeSessions extends View {
   // account already trusts) starts Claude on that account, and once its prompt is ready this
   // types /login, which asks how to sign in and opens the browser.
   signIn(cx, account) {
+    this.openInClaude(cx, account, "/login", "Sign in",
+      { title: "Sign in to your other account", body: "Choose how to sign in in the new tab. Every account sees the same sessions." });
+  }
+
+  // A terminal tab in the folder in front with Claude on that account (null: the one in use);
+  // once its prompt is ready, this types the command.
+  openInClaude(cx, account, command, name, toast) {
     cx.spawn(async (cx) => {
       try {
         const folder = spaces().find((s) => s.active && !s.machine && s.folder)?.folder ?? home();
         const space = spaceByFolder().get(trim(folder));
         const argv = launch(account);
         const made = space
-          ? await doCmd("tab.new", { space: space.id, folder, argv, focus: true, name: "Sign in" })
-          : await doCmd("space.new", { name: folderLabel(folder), folder, argv, focus: true, tab: "Sign in" });
-        notify({ title: "Sign in to your other account", body: "Choose how to sign in in the new tab. Every account sees the same sessions.", level: "info" });
+          ? await doCmd("tab.new", { space: space.id, folder, argv, focus: true, name })
+          : await doCmd("space.new", { name: folderLabel(folder), folder, argv, focus: true, tab: name });
+        if (toast) notify({ ...toast, level: "info" });
         for (let i = 0; i < 150 && made?.terminal; i++) { // up to a minute, for a trust prompt to be answered
           await sleep(cx, 400);
           const screen = (await hc(["read", made.terminal])).stdout ?? "";
-          if (promptReady(screen)) { await hc(["keys", made.terminal, "/", "l", "o", "g", "i", "n", "enter"]); break; }
+          if (promptReady(screen)) { await hc(["keys", made.terminal, ...command.split(""), "enter"]); break; }
         }
       } catch (e) {
-        notify({ title: "Couldn't open the sign-in", body: String(e?.message ?? e), level: "error" });
+        notify({ title: `Couldn't open ${command}`, body: String(e?.message ?? e), level: "error" });
       }
       this.loadAccounts(cx, true);
     });
@@ -868,11 +881,16 @@ export default class ClaudeSessions extends View {
       .child(row("acct-add", div().size(28).flex_none().rounded(14).border(1).border_color(p.line).flex().items_center().justify_center()
         .child(svg(OWN("user-plus")).size(14).text_color(p.dim)), "Add another account", null, null, (_e, cx) => this.addAccount(cx)))
       .child(div().mx(8).my(4).h(1).bg(p.line))
+      .child(h_flex().id("acct-claude-settings").h(36).px(8).gap(10).rounded(8).items_center().cursor_pointer()
+        .text_size(13.5).text_color(p.text).hover((s) => s.bg(p.hover))
+        .on_click((_e, cx) => { this.accountsOpen = false; cx.notify(); openSettings(); })
+        .child(div().w(28).flex().justify_center().child(svg(ICON("settings")).size(15).text_color(p.dim)))
+        .child("Claude settings"))
       .child(h_flex().id("acct-settings").h(36).px(8).gap(10).rounded(8).items_center().cursor_pointer()
         .text_size(13.5).text_color(p.dim).hover((s) => s.bg(p.hover).text_color(p.text))
         .on_click((_e, cx) => { this.accountsOpen = false; cx.notify(); run("app.settings"); })
-        .child(div().w(28).flex().justify_center().child(svg(ICON("settings")).size(15)))
-        .child("Settings"))
+        .child(div().w(28).flex().justify_center().child(svg(ICON("monitor")).size(15)))
+        .child("Herdr settings"))
       .child(div().px(8).pt(4).pb(6).text_size(12).text_color(p.faint)
         .child("New sessions start on the checked account. Every account sees the same sessions."));
   }
@@ -1012,6 +1030,7 @@ export default class ClaudeSessions extends View {
     if (this.mode === "bar") return this.renderBar();
     if (this.mode === "menu") return this.renderMenu();
     if (this.mode === "rename") return this.renderRename();
+    if (this.mode === "settings") return renderSettings(this, pal(), FONT, cx);
     return this.renderList(cx);
   }
 }

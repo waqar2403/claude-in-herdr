@@ -30,7 +30,7 @@ This script only finds them and opens them in Herdr; it never copies or edits a 
                                      linked to the same sessions, settings and skills as ~/.claude
   herdr-claude launch [--account N] [claude args]  runs claude with that account (default: the one in use)
 """
-import glob, json, os, re, shutil, subprocess, sys, time
+import glob, json, os, re, shlex, shutil, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 PROJECTS = os.path.join(HOME, ".claude", "projects")
@@ -707,6 +707,170 @@ def merge_limits(kept, new):
     return out or None
 
 
+# ---- settings ------------------------------------------------------------------------------
+# The Claude settings window in Herdr. Settings from ~/.claude/settings.json, which every account
+# shares (each account's settings.json is a link to it): written here a key at a time, the rest
+# kept. MCP servers and plugins go through Claude Code's own commands, for the account in use.
+
+SETTINGS_FILE = os.path.join(HOME, ".claude", "settings.json")
+SETTING_KEYS = {  # key: allowed values (None: any of that type)
+    "model": (str, None), "effortLevel": (str, ["low", "medium", "high", "xhigh", "max"]),
+    "permissions.defaultMode": (str, ["default", "acceptEdits", "auto", "plan", "dontAsk"]),
+    "outputStyle": (str, None), "theme": (str, ["dark", "light", "dark-daltonized", "light-daltonized", "dark-ansi", "light-ansi"]),
+    "spinnerTipsEnabled": (bool, None), "alwaysThinkingEnabled": (bool, None), "verbose": (bool, None),
+    "respectGitignore": (bool, None), "cleanupPeriodDays": (int, None), "language": (str, None),
+    "attribution.commit": (str, None), "attribution.pr": (str, None),
+}
+SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|AUTH", re.I)
+
+
+def settings_load():
+    return read_json(SETTINGS_FILE) or {}
+
+
+def settings_save(d):
+    # Written in place, never replaced, so the accounts' links to it stay links.
+    perms = d.get("permissions")
+    if isinstance(perms, dict):
+        for k in [k for k, v in perms.items() if v in ([], {}, None)]:
+            perms.pop(k)
+        if not perms:
+            d.pop("permissions")
+    with open(SETTINGS_FILE, "w") as f:
+        json.dump(d, f, indent=2)
+        f.write("\n")
+
+
+def dig(d, key):
+    for part in key.split("."):
+        d = d.get(part) if isinstance(d, dict) else None
+    return d
+
+
+def put(d, key, value):
+    parts = key.split(".")
+    for part in parts[:-1]:
+        d = d.setdefault(part, {})
+    if value is None:
+        d.pop(parts[-1], None)
+    else:
+        d[parts[-1]] = value
+
+
+def run_claude(account, args, timeout=60):
+    try:
+        r = subprocess.run([claude_bin(), *args], env=claude_env(account), capture_output=True, text=True,
+                           timeout=timeout, cwd=HOME)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def output_styles():
+    names = ["default", "Explanatory", "Learning"]
+    d = os.path.join(CLAUDE_DIR, "output-styles")
+    for f in sorted(glob.glob(os.path.join(d, "*.md"))):
+        name = os.path.basename(f)[:-3]
+        for line in open(f, errors="ignore").read().split("\n")[:12]:
+            if line.startswith("name:"):
+                name = line[5:].strip().strip("'\"") or name
+        names.append(name)
+    return names
+
+
+def cmd_config(args):
+    sub = args[0] if args else "get"
+    account = active_account()
+    if sub == "get":
+        d = settings_load()
+        conf = read_json(os.path.join(account_dir(account), ".claude.json")) or {}
+        mcp = []
+        for name, m in sorted((conf.get("mcpServers") or {}).items()):
+            target = m.get("url") or " ".join([m.get("command") or "", *(m.get("args") or [])]).strip()
+            mcp.append({"name": name, "type": m.get("type") or ("http" if m.get("url") else "stdio"), "target": target})
+        env = [{"name": k, "value": ("•" * 8 if SECRET.search(k) else v)} for k, v in sorted((d.get("env") or {}).items())]
+        perms = d.get("permissions") or {}
+        who = next((x for x in (read_json(ACCOUNTS_CACHE) or {}).get("accounts", []) if x.get("name") == account), {})
+        print(json.dumps({
+            "account": {"name": account, "label": who.get("email") or who.get("displayName") or account},
+            "settings": {k: dig(d, k) for k in SETTING_KEYS},
+            "coauthor": dig(d, "attribution.commit") != "" and d.get("includeCoAuthoredBy") is not False,
+            "rules": {k: perms.get(k) or [] for k in ("allow", "ask", "deny")},
+            "env": env, "mcp": mcp, "outputStyles": output_styles(),
+        }))
+    elif sub == "set":  # config set <key> <json value, null to remove>
+        key, value = args[1], json.loads(args[2])
+        if key not in SETTING_KEYS:
+            sys.exit(f"not a setting this changes: {key}")
+        kind, allowed = SETTING_KEYS[key]
+        if value is not None and (not isinstance(value, kind) or (allowed and value not in allowed)):
+            sys.exit(f"not a value for {key}: {value!r}")
+        d = settings_load()
+        put(d, key, value)
+        if key == "attribution.commit" and d.get("includeCoAuthoredBy") is False and value is None:
+            d.pop("includeCoAuthoredBy")
+        if isinstance(d.get("attribution"), dict) and not d["attribution"]:
+            d.pop("attribution")
+        settings_save(d)
+        print(json.dumps({"ok": True}))
+    elif sub == "rule":  # config rule add|remove allow|ask|deny <rule>
+        op, kind, rule = args[1], args[2], args[3].strip()
+        if kind not in ("allow", "ask", "deny") or not rule:
+            sys.exit("usage: config rule add|remove allow|ask|deny <rule>")
+        d = settings_load()
+        rules = d.setdefault("permissions", {}).setdefault(kind, [])
+        if op == "add" and rule not in rules:
+            rules.append(rule)
+        elif op == "remove" and rule in rules:
+            rules.remove(rule)
+        settings_save(d)
+        print(json.dumps({"ok": True}))
+    elif sub == "env":  # config env set <NAME> <value> | config env remove <NAME>
+        name = args[2].strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            sys.exit(f"not a variable name: {name}")
+        d = settings_load()
+        env = d.setdefault("env", {})
+        if args[1] == "set":
+            env[name] = args[3]
+        else:
+            env.pop(name, None)
+        if not env:
+            d.pop("env")
+        settings_save(d)
+        print(json.dumps({"ok": True}))
+    elif sub == "mcp":  # config mcp add <name> <url or command line> | config mcp remove <name>
+        name = args[2].strip()
+        if args[1] == "add":
+            target = args[3].strip()
+            if re.match(r"https?://", target):
+                cmd = ["mcp", "add", "-s", "user", "--transport", "http", name, target]
+            else:
+                cmd = ["mcp", "add", "-s", "user", name, "--", *shlex.split(target)]
+        else:
+            cmd = ["mcp", "remove", "-s", "user", name]
+        code, out = run_claude(account, cmd)
+        if code:
+            sys.exit(out or "Claude Code refused it")
+        print(json.dumps({"ok": True}))
+    elif sub == "plugins":
+        code, out = run_claude(account, ["plugin", "list", "--json"])
+        try:
+            plugins = json.loads(out)
+        except json.JSONDecodeError:
+            sys.exit(out or "couldn't list the plugins")
+        print(json.dumps([{k: p.get(k) for k in ("id", "displayName", "summary", "enabled", "scope", "category")} for p in plugins]))
+    elif sub == "plugin":  # config plugin enable|disable <id>
+        if args[1] not in ("enable", "disable"):
+            sys.exit("usage: config plugin enable|disable <id>")
+        code, out = run_claude(account, ["plugin", args[1], args[2]])
+        if code:
+            sys.exit(out or "Claude Code refused it")
+        print(json.dumps({"ok": True}))
+    else:
+        sys.exit(f"unknown: config {sub}")
+
+
 def read_json(path):
     try:
         return json.load(open(path))
@@ -993,7 +1157,7 @@ def main():
      "set": cmd_set, "rename": cmd_rename, "search": cmd_search, "chat": cmd_chat,
      "statusline": cmd_statusline, "usage": cmd_usage, "terminals": cmd_terminals,
      "commands": cmd_commands, "paste-image": cmd_paste_image, "account": cmd_account,
-     "launch": cmd_launch}.get(
+     "launch": cmd_launch, "config": cmd_config}.get(
         cmd, lambda _: sys.exit(f"unknown command {cmd}\n{__doc__}"))(rest)
 
 
