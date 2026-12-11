@@ -119,6 +119,16 @@ function promptEmpty(text) {
   return lines.slice(-8).some((l) => l === "❯") && !lines.slice(-30).some((l) => /Select model/.test(l));
 }
 
+// Claude's reply box is on screen: a line starting with ❯ right under its top rule. A menu
+// such as /config hides it, and text sent then would land in that menu instead.
+function promptVisible(text) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i > 0 && i >= lines.length - 25; i--) {
+    if (lines[i].startsWith("❯") && /^─{3,}/.test(lines[i - 1])) return true;
+  }
+  return false;
+}
+
 // The effort level the terminal shows after a change ("◐ medium · /effort").
 function effortOnScreen(text) {
   const lines = text.split("\n");
@@ -496,9 +506,19 @@ export default class ClaudeChat extends View {
     const files = this.files.splice(0);
     // Attached files go as paths on lines of their own; Claude reads them from there.
     const message = [text, files.join("\n")].filter((x) => x.trim()).join("\n\n");
-    if (!/^\/(model|effort)\b/.test(text)) this.pending.push({ text, files, at: Date.now() });
+    const item = { text, files, at: Date.now() };
+    if (!/^\/(model|effort)\b/.test(text)) this.pending.push(item);
     this.follow(cx);
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
+      if (!promptVisible((await hc(["read", this.term()])).stdout ?? "")) {
+        // A menu is open in the terminal: give the message back instead of typing into the menu.
+        this.pending = this.pending.filter((x) => x !== item);
+        if (!this.box.value()) this.box.set_value(text);
+        this.files.push(...files);
+        cx.notify();
+        notify({ title: "Message not sent", body: "A menu is open in the terminal. Close it with Esc, then send again.", level: "error" });
+        return;
+      }
       const r = await hc(["send", this.term(), message]);
       if (r.code !== 0) notify({ title: "Couldn't send the message", body: (r.stderr || r.stdout || "").trim(), level: "error" });
     });
