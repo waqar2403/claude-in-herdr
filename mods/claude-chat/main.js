@@ -129,6 +129,19 @@ function promptVisible(text) {
   return false;
 }
 
+// A message as Claude's rewind list shows it: one line, spaces collapsed.
+const oneLine = (text) => (text ?? "").replace(/\s+/g, " ").trim();
+
+// The highlighted entry of a list in the terminal ("❯ text"), or null.
+function selectedLine(text) {
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 60); i--) {
+    const m = /^\s*❯\s+(.*?)\s*$/.exec(lines[i]);
+    if (m) return m[1];
+  }
+  return null;
+}
+
 // The effort level the terminal shows after a change ("◐ medium · /effort").
 function effortOnScreen(text) {
   const lines = text.split("\n");
@@ -350,7 +363,7 @@ export default class ClaudeChat extends View {
         for (const e of d.events) if (e.k === "ultracode") this.ultracode = e;
         if (d.events.length || d.reset) {
           const follow = !this.loaded || this.atEnd();
-          this.events.push(...d.events);
+          this.addEvents(d.events);
           this.cache = null;
           this.taskCache = null;
           for (const e of d.events) if (e.k === "user" || e.k === "command" || e.k === "shell") this.arrived(e);
@@ -369,6 +382,162 @@ export default class ClaudeChat extends View {
         cx.notify();
       }
     });
+  }
+
+  // Adds what the transcript says. After a rewind, Claude writes the next message as a second
+  // child of the point it went back to: the first child and all after it are a dropped branch.
+  addEvents(list) {
+    for (const e of list) {
+      if (e.uuid) {
+        const at = this.events.findIndex((x) => x.uuid && x.uuid !== e.uuid && x.parent === e.parent);
+        if (at >= 0) this.events.length = at;
+        if (this.cut && e.parent === this.cut.parent && e.uuid !== this.cut.uuid) this.cut = null;
+      }
+      this.events.push(e);
+    }
+    this.applyCut();
+  }
+
+  // Rewound and nothing sent since: the transcript still holds the old branch, so hide it.
+  applyCut() {
+    if (!this.cut) return;
+    const at = this.events.findIndex((x) => x.uuid === this.cut.uuid);
+    if (at >= 0) this.events.length = at;
+    this.cache = null;
+    this.taskCache = null;
+  }
+
+  // Edit: the conversation goes back to before this message and its text returns to the box.
+  // Revert: the conversation and Claude's file edits go back to before it. Both drive the
+  // terminal's own /rewind, so Claude's checkpoints do the work.
+  rewindTo(cx, key, e, how) {
+    if (this.rewinding) return;
+    this.rewinding = key;
+    this.confirmRevert = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const err = await this.runRewind(cx, e, how);
+        if (err) {
+          notify({ title: how === "edit" ? "Couldn't edit the message" : "Couldn't revert", body: err, level: "error" });
+          return;
+        }
+        this.cut = { uuid: e.uuid, parent: e.parent };
+        this.applyCut();
+        if (how === "edit") {
+          this.box.set_value(e.text ?? "");
+          this.files = [...(e.files ?? [])];
+          this.box.focus();
+        } else {
+          notify({ title: "Reverted", body: "The chat and Claude's file edits are back to before that message. Changes made by shell commands are not undone.", level: "info" });
+        }
+      } finally {
+        this.rewinding = null;
+        cx.notify();
+      }
+    });
+  }
+
+  async runRewind(cx, e, how) {
+    const term = this.term();
+    const screen = async () => (await hc(["read", term])).stdout ?? "";
+    const until = async (test, ms) => {
+      let s = "";
+      for (let t = 0; t <= ms; t += 150) { s = await screen(); if (test(s)) return s; await sleep(cx, 150); }
+      return null;
+    };
+    if (!promptEmpty(await screen())) return "Clear what is typed in the terminal, or close its menu, and try again.";
+    const users = this.events.filter((x) => x.k === "user" && x.uuid);
+    const at = users.findIndex((x) => x.uuid === e.uuid);
+    if (at < 0) return "This message is no longer in the conversation.";
+    const head = oneLine(e.text);
+    const matches = (sel) => {
+      const a = oneLine(sel).replace(/…$/, "").trim();
+      return Boolean(a) && (head.startsWith(a) || a.startsWith(head));
+    };
+    await hc(["keys", term, "/", "r", "e", "w", "i", "n", "d", "enter"]);
+    if (!(await until((s) => /\(current\)/.test(s) && /Rewind/.test(s), 3000))) {
+      await hc(["keys", term, "escape"]);
+      return "Claude's rewind list didn't open.";
+    }
+    // Jump to where it should be, then step up if the list holds entries this view doesn't show.
+    const later = users.length - 1 - at;
+    await hc(["keys", term, ...Array(later + 1).fill("up")]);
+    let sel = selectedLine(await screen());
+    for (let i = 0; i < 60 && sel !== null && !matches(sel); i++) {
+      await hc(["keys", term, "up"]);
+      const next = selectedLine(await screen());
+      if (next === sel) { sel = null; break; } // the top of the list
+      sel = next;
+    }
+    if (sel === null || !matches(sel)) {
+      await hc(["keys", term, "escape"]);
+      return "Couldn't find this message in Claude's rewind list.";
+    }
+    await hc(["keys", term, "enter"]);
+    const s = await until((s) => /Restore conversation/.test(s), 3000);
+    if (!s) {
+      await hc(["keys", term, "escape", "escape"]);
+      return "Claude didn't offer to restore the conversation.";
+    }
+    const opts = [];
+    for (const line of s.split("\n")) {
+      const m = /^\s*(❯)?\s*(\d+)\.\s+(.*?)\s*$/.exec(line);
+      if (m) opts.push({ cur: Boolean(m[1]), label: m[3] });
+    }
+    const want = how === "revert" && opts.some((o) => o.label === "Restore code and conversation")
+      ? "Restore code and conversation" : "Restore conversation";
+    const from = opts.findIndex((o) => o.cur), to = opts.findIndex((o) => o.label === want);
+    if (from < 0 || to < 0) {
+      await hc(["keys", term, "escape", "escape"]);
+      return "Claude's restore options weren't as expected.";
+    }
+    const n = to - from;
+    await hc(["keys", term, ...Array(Math.abs(n)).fill(n > 0 ? "down" : "up"), "enter"]);
+    if (!(await until(promptVisible, 5000))) return "Claude didn't return to its prompt.";
+    // Claude puts the message back in its prompt: clear it, the box here takes it instead.
+    for (let i = 0; i < 40; i++) {
+      if (promptEmpty(await screen())) return null;
+      await hc(["keys", term, "ctrl+u", "backspace"]);
+    }
+    return null;
+  }
+
+  // Under a message you sent, while pointed at: copy, edit, revert.
+  userActions(p, key, e) {
+    const busy = this.rewinding === key;
+    const confirm = this.confirmRevert === key;
+    const copied = this.copied === key;
+    const st = this.status();
+    const idle = st !== "working" && st !== "blocked" && !this.rewinding;
+    let row = h_flex().w_full().justify_end().items_center().gap(2).pt(4)
+      .when(!(busy || confirm || copied || this.hoverMsg === key), (el) => el.invisible());
+    if (busy) {
+      return row.child(h_flex().h(24).gap(6).items_center().text_size(12.5).text_color(p.dim)
+        .child(svg(ICON("spinner")).size(13).spin(900)).child("Going back…"));
+    }
+    const btn = (id, icon, tip, fn) => div().id(`${id}-${key}`).p(5).rounded(6).text_color(p.faint).cursor_pointer()
+      .hover((s) => s.bg(p.hover).text_color(p.text)).tooltip(tip)
+      .on_click((_e, cx) => fn(cx)).child(svg(icon).size(14));
+    row = row.child(btn("ucp", copied ? ICON("check") : OWN("copy"), copied ? "Copied" : "Copy", (cx) => {
+      cx.write_to_clipboard(e.text ?? "");
+      this.copied = key;
+      cx.notify();
+      cx.timer.after(1500, (cx) => { if (this.copied === key) { this.copied = null; cx.notify(); } });
+    }));
+    if (!idle || !this.term()) return row;
+    row = row.child(btn("ued", OWN("pencil"), "Edit: go back to before this message and change it", (cx) => this.rewindTo(cx, key, e, "edit")));
+    if (confirm) {
+      return row.child(div().id(`urv-${key}`).h(24).px(10).ml(2).flex().items_center().rounded(6).text_size(12.5)
+        .bg(p.hover).text_color(p.text).cursor_pointer().hover((s) => s.opacity(0.85))
+        .on_click((_e, cx) => this.rewindTo(cx, key, e, "revert"))
+        .child("Revert chat and files to here?"));
+    }
+    return row.child(btn("urv", OWN("undo"), "Revert: undo the chat and Claude's file edits from here on", (cx) => {
+      this.confirmRevert = key;
+      cx.notify();
+      cx.timer.after(5000, (cx) => { if (this.confirmRevert === key) { this.confirmRevert = null; cx.notify(); } });
+    }));
   }
 
   // A message sent from here showed up in the transcript: it is no longer pending. Matched by
@@ -894,7 +1063,16 @@ export default class ClaudeChat extends View {
 
   turn(p, t, live, last) {
     const out = [];
-    if (t.user) out.push(this.bubble(p, t.key, t.user));
+    if (t.user) {
+      const actions = t.user.k === "user" && t.user.uuid;
+      out.push(v_flex().id(`msg-${t.key}`)
+        .on_hover((on, cx) => {
+          if (on) this.hoverMsg = t.key; else if (this.hoverMsg === t.key) this.hoverMsg = null;
+          cx.notify();
+        })
+        .child(this.bubble(p, t.key, t.user))
+        .when(Boolean(actions), (el) => el.child(this.userActions(p, t.key, t.user))));
+    }
     for (const item of t.items) {
       if (item.kind === "text") {
         out.push(v_flex().pt(14).child(TextView.markdown(`md-${item.key}`, item.text).selectable(true).raw_html(false)

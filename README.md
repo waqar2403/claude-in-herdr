@@ -8,6 +8,7 @@ The Claude Code desktop app experience in the terminal: a layout and two mods fo
 
 - **Sessions sidebar**: sessions grouped by folder, collapsible, with search, pin, rename and archive. Sessions from the desktop app show up too.
 - **Chat view**: messages, tool steps, the task list and a live "Thinking" line next to the terminal.
+- **Edit and revert**: under any message you sent, edit it (the chat goes back to before it) or revert the chat and Claude's file edits to that point. Both use Claude's own `/rewind`.
 - **Composer**: slash command suggestions, file and image attachments, drag and drop, stop.
 - **Model menu**: model, effort and Ultracode, for the current session only.
 - **Usage**: context ring and plan limits.

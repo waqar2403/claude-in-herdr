@@ -606,6 +606,12 @@ def chat_events(d):
         if text or images:
             body, files = attached("\n\n".join(text))
             out.append({"k": "user", "text": body, "images": images, "files": files, "ts": ts})
+        # Where the message sits in the conversation. After a rewind the next message is written
+        # as a second child of the point it went back to: the chat view drops the old branch.
+        for e in out:
+            if e["k"] in ("user", "command", "shell"):
+                e.update(uuid=d.get("uuid"), parent=d.get("parentUuid"))
+                break
         return out
     if t == "assistant" and isinstance(content, list):
         for c in content:
