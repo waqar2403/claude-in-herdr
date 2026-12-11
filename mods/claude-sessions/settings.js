@@ -21,7 +21,7 @@ const PAGES = [
 const MODELS = [["Default", null], ["Opus", "opus"], ["Sonnet", "sonnet"], ["Haiku", "haiku"], ["Fable", "fable"]];
 const EFFORTS = [["Default", null], ["Low", "low"], ["Medium", "medium"], ["High", "high"], ["Extra high", "xhigh"], ["Max", "max"]];
 const MODES = [["Ask first", "default"], ["Accept edits", "acceptEdits"], ["Auto", "auto"], ["Plan", "plan"], ["Don't ask", "dontAsk"]];
-const THEMES = [["Dark", "dark"], ["Light", "light"], ["Dark, colorblind", "dark-daltonized"], ["Light, colorblind", "light-daltonized"]];
+const THEMES = [["Auto", "auto"], ["Dark", "dark"], ["Light", "light"], ["Dark, colorblind", "dark-daltonized"], ["Light, colorblind", "light-daltonized"], ["Dark, ANSI", "dark-ansi"], ["Light, ANSI", "light-ansi"]];
 const RULE_KINDS = [["Allow", "allow"], ["Ask", "ask"], ["Deny", "deny"]];
 
 export function initSettings(view) {
@@ -221,7 +221,7 @@ function general(view, p) {
     .child(row(p, "g-coauthor", "Credit Claude in commits", "Adds a Co-Authored-By line to commits Claude makes.",
       toggle(p, "g-coauthor-t", s.data.coauthor, (_e, cx) => set(view, cx, "attribution.commit", s.data.coauthor ? "" : null))))
     .child(heading(p, "Terminal"))
-    .child(row(p, "g-theme", "Theme", "Colors of Claude in the terminal.",
+    .child(row(p, "g-theme", "Theme", "Colors of Claude in the terminal. Claude reads it when a session starts: use /theme to change an open one.",
       choice(p, "g-theme-c", THEMES, v.theme ?? "dark", (cx, x) => set(view, cx, "theme", x))))
     .child(row(p, "g-tips", "Show tips", "Tips while Claude works.",
       toggle(p, "g-tips-t", v.spinnerTipsEnabled !== false, (_e, cx) => set(view, cx, "spinnerTipsEnabled", v.spinnerTipsEnabled === false ? null : false))))

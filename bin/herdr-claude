@@ -716,7 +716,7 @@ SETTINGS_FILE = os.path.join(HOME, ".claude", "settings.json")
 SETTING_KEYS = {  # key: allowed values (None: any of that type)
     "model": (str, None), "effortLevel": (str, ["low", "medium", "high", "xhigh", "max"]),
     "permissions.defaultMode": (str, ["default", "acceptEdits", "auto", "plan", "dontAsk"]),
-    "outputStyle": (str, None), "theme": (str, ["dark", "light", "dark-daltonized", "light-daltonized", "dark-ansi", "light-ansi"]),
+    "outputStyle": (str, None), "theme": (str, ["auto", "dark", "light", "dark-daltonized", "light-daltonized", "dark-ansi", "light-ansi"]),
     "spinnerTipsEnabled": (bool, None), "alwaysThinkingEnabled": (bool, None), "verbose": (bool, None),
     "respectGitignore": (bool, None), "cleanupPeriodDays": (int, None), "language": (str, None),
     "attribution.commit": (str, None), "attribution.pr": (str, None),
