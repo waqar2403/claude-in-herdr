@@ -724,10 +724,14 @@ export default class ClaudeChat extends View {
   // Under the latest message, as in the desktop app: the plan's intro, then each step with a
   // filled check when done, a spinner while in progress, a dashed circle before.
   taskCard(p) {
-    const { list, intro, last, lastUser } = this.tasks();
-    if (!list.length) return null;
-    if (list.every((t) => t.status === "completed") && last < lastUser) return null;
-    const working = this.status() === "working";
+    let { list, intro, last, lastUser } = this.tasks();
+    // The list belongs to the turn that last changed it. Once a newer message is sent, that turn
+    // is over: the list goes, so an old unfinished plan never looks like the current work.
+    if (!list.length || last < lastUser) return null;
+    const st = this.status();
+    const working = st === "working";
+    // As in the desktop app, a turn that has ended checks off the step it was on.
+    if (st && st !== "working" && st !== "blocked") list = list.map((t) => (t.status === "in_progress" ? { ...t, status: "completed" } : t));
     const icon = (st) => st === "completed"
       ? div().size(18).flex_none().rounded(9).bg(p.dim).flex().items_center().justify_center()
         .child(svg(ICON("check")).size(11).text_color(p.bg))
@@ -735,7 +739,7 @@ export default class ClaudeChat extends View {
         ? svg(ICON("spinner")).size(18).flex_none().text_color(p.text).when(working, (el) => el.spin(900))
         : svg(OWN("circle-dashed")).size(18).flex_none().text_color(p.faint);
     return v_flex().pt(16).gap(14)
-      .when(Boolean(intro) && last > lastUser, (el) => el.child(div().text_size(16).text_color(p.text).child(intro)))
+      .when(Boolean(intro), (el) => el.child(div().text_size(16).text_color(p.text).child(intro)))
       .child(v_flex().id("cc-tasks").px(18).py(8).rounded(14).border(1).border_color(p.line)
         .children(list.map((t, i) => h_flex().id(`tk-${i}`).min_h(37).gap(12).items_center().text_size(15.5)
           .child(icon(t.status))
