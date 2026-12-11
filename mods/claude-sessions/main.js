@@ -895,16 +895,18 @@ export default class ClaudeSessions extends View {
 
   planCard(p) {
     const limits = this.plan.rate_limits;
-    const rows = [div().text_size(12).text_color(p.faint).child("Plan usage")];
+    const who = this.activeAccount();
+    const rows = [div().text_size(12).text_color(p.faint).truncate()
+      .child(who ? `Plan usage \u00b7 ${who.email || accountLabel(who)}` : "Plan usage")];
     for (const [key, label] of [["five_hour", "Current session"], ["seven_day", "Weekly"]]) {
       const w = limits[key];
-      if (!w) continue;
-      const live = w.resets_at * 1000 > Date.now();
+      const live = w && w.resets_at * 1000 > Date.now();
       rows.push(h_flex().justify_between().text_size(13.5)
           .child(div().text_color(p.text).child(label))
-          .child(div().text_color(p.dim).child(live ? `${Math.round(w.used_percentage)}%` : "\u2014")),
+          .child(div().text_color(p.dim).child(!w ? "\u2014" : `${live ? Math.round(w.used_percentage) : 0}%`)),
         bar(p, live ? w.used_percentage : 0),
-        div().text_size(12.5).text_color(p.faint).child(resets(w.resets_at)));
+        div().text_size(12.5).text_color(p.faint)
+          .child(!w ? "Shows after Claude's next reply" : live ? resets(w.resets_at) : "A new window starts with your next message"));
     }
     const mins = Math.round((Date.now() / 1000 - (this.plan.received_at ?? 0)) / 60);
     rows.push(div().pt(2).text_size(12).text_color(p.faint)

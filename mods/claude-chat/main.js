@@ -1084,12 +1084,14 @@ export default class ClaudeChat extends View {
       blocks.push(head("This conversation", `${ctx.used_percentage}%`), this.bar(p, ctx.used_percentage),
         note(`${tokens(used)} of ${tokens(ctx.context_window_size)} tokens. Claude summarizes older messages near the limit.`));
     } else blocks.push(note("Shows after Claude's next reply in this tab."));
-    blocks.push(section("Plan usage"));
+    const who = this.usage?.account_label;
+    blocks.push(section(who ? `Plan usage \u00b7 ${who}` : "Plan usage"));
     const win = (key, label) => {
       const w = limits?.[key];
-      if (!w) return;
+      if (!w) { if (limits) blocks.push(head(label, "\u2014"), note("Shows after Claude's next reply.")); return; }
       const stale = w.resets_at * 1000 <= Date.now();
-      blocks.push(head(label, stale ? "\u2014" : `${Math.round(w.used_percentage)}%`), this.bar(p, stale ? 0 : w.used_percentage), note(resets(w.resets_at)));
+      blocks.push(head(label, `${stale ? 0 : Math.round(w.used_percentage)}%`), this.bar(p, stale ? 0 : w.used_percentage),
+        note(stale ? "A new window starts with your next message" : resets(w.resets_at)));
     };
     win("five_hour", "Current session");
     win("seven_day", "Weekly");

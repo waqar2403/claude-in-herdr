@@ -673,11 +673,10 @@ def cmd_statusline(_args):
             write_json(path, {"session_id": sid, "at": d["received_at"], "cwd": d.get("cwd"), "pid": pid,
                               "account": account})
     plan_file = plan_path(account_of_dir(os.environ.get("CLAUDE_CONFIG_DIR")))
-    limits = d.get("rate_limits")
-    if limits:  # the same for every session of the account: keep the newest
+    kept = read_json(plan_file) or {}
+    limits = merge_limits(kept.get("rate_limits"), d.get("rate_limits"))
+    if limits != kept.get("rate_limits"):
         write_json(plan_file, {"rate_limits": limits, "received_at": d["received_at"]})
-    else:  # not every update carries them: show the last ones kept
-        limits = (read_json(plan_file) or {}).get("rate_limits")
     ctx = d.get("context_window") or {}
     parts = [(d.get("model") or {}).get("display_name") or ""]
     if ctx.get("used_percentage") is not None:
@@ -687,6 +686,25 @@ def cmd_statusline(_args):
         if pct is not None:
             parts.append(f"{label} {round(pct)}%")
     print(" · ".join(p for p in parts if p))
+
+
+def merge_limits(kept, new):
+    """The account's limits, from what was kept and what one session just reported. Every open
+    session reports the limits it last heard from the server, an idle one from hours ago, and
+    not always both windows. So each window keeps the newest: the later reset time, and in the
+    same window the higher share, as use within a window only grows."""
+    out = dict(kept) if isinstance(kept, dict) else {}
+    for key, w in (new.items() if isinstance(new, dict) else []):
+        if not isinstance(w, dict) or w.get("used_percentage") is None:
+            continue
+        old = out.get(key)
+        if not isinstance(old, dict) or old.get("resets_at") is None:
+            out[key] = w
+            continue
+        t_new, t_old = w.get("resets_at") or 0, old.get("resets_at") or 0
+        if t_new > t_old + 120 or (abs(t_new - t_old) <= 120 and w["used_percentage"] > (old.get("used_percentage") or 0)):
+            out[key] = w
+    return out or None
 
 
 def read_json(path):
@@ -711,8 +729,9 @@ def cmd_usage(args):
         if d:
             session = {k: d.get(k) for k in ("model", "effort", "cost", "context_window", "received_at")}
     account = (terminal or {}).get("account") or active_account()
+    who = next((x for x in (read_json(ACCOUNTS_CACHE) or {}).get("accounts", []) if x.get("name") == account), {})
     print(json.dumps({"session": session, "plan": read_json(plan_path(account)), "terminal": terminal,
-                      "account": account}))
+                      "account": account, "account_label": who.get("email") or who.get("displayName")}))
 
 
 def cmd_terminals(_args):
